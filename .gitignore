@@ -1,0 +1,21 @@
+# local design references (not published)
+docs/reference/
+
+# local notes
+.superpowers/
+
+# Node
+node_modules/
+dist/
+*.log
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Editors / OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
