@@ -1,0 +1,21 @@
+:root {
+  --dock-height: 60px;
+  --dock-radius: 16px;
+  --dock-padding: 6px;
+  --tile-gap: 6px;
+  --tile-height: 48px;
+  --tile-radius: 12px;
+  --tile-fill: rgb(255 255 255 / 0.06);
+  --tile-border: rgb(255 255 255 / 0.08);
+  --text-1: #fff;
+  --text-2: rgb(255 255 255 / 0.6);
+  --accent: #0a84ff;
+  --battery-a: #4aa8ff;
+  --battery-b: #1d7bff;
+  --usage-green: #30d158;
+  --weekday-red: #ff453a;
+  --claude-orange: #d97757;
+  --fs-label: 11px;
+  --fs-value: 20px;
+  --fs-meta: 10px;
+}
