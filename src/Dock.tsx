@@ -1,3 +1,5 @@
+import { APP_NAME } from './lib/app';
+
 export function Dock() {
-  return <div>Tilebar dock</div>;
+  return <div>{APP_NAME} dock</div>;
 }

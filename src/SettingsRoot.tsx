@@ -1,3 +1,5 @@
+import { APP_NAME } from './lib/app';
+
 export function SettingsRoot() {
-  return <div>Tilebar settings</div>;
+  return <div>{APP_NAME} settings</div>;
 }
