@@ -228,6 +228,11 @@ pub fn current_state() -> SavedTaskbar {
 }
 
 /// The mode this process has the taskbar hidden in, or `None` when it isn't hiding it.
+/// Whether `quit_and_restore` has begun.
+pub fn quitting() -> bool {
+    QUITTING.load(Ordering::Acquire)
+}
+
 pub fn hidden_mode() -> Option<TaskbarMode> {
     mode_from_code(HIDDEN_MODE.load(Ordering::Acquire))
 }
@@ -237,6 +242,11 @@ pub fn hidden_mode() -> Option<TaskbarMode> {
 /// [`restore`] first. Fails, changing nothing, if "Hide completely" can't have its guard.
 pub fn apply_hide(mode: TaskbarMode) -> anyhow::Result<()> {
     let _ops = ops();
+    // QUITTING is set before quit_and_restore takes this lock, so a hide that gets here first is
+    // restored by that quit, and one that comes after it never hides what nothing will restore.
+    if QUITTING.load(Ordering::Acquire) {
+        anyhow::bail!("the app is quitting; not hiding the taskbar");
+    }
     if mode == TaskbarMode::HideCompletely && msgwindow::msg_hwnd() == 0 {
         anyhow::bail!("the shell message thread is not running, so the guard hook can't be installed");
     }

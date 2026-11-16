@@ -52,6 +52,8 @@ pub struct Applied {
 pub trait Effects {
     /// Whether this process currently has the taskbar hidden.
     fn taskbar_hidden(&self) -> bool;
+    /// Whether a quit has begun (`quit_and_restore` is the single exit path).
+    fn quitting(&self) -> bool;
     fn current_state(&self) -> SavedTaskbar;
     fn restore(&self, saved: &SavedTaskbar) -> anyhow::Result<()>;
     fn apply_hide(&self, mode: TaskbarMode) -> anyhow::Result<()>;
@@ -79,7 +81,11 @@ pub fn view_of(cfg: &Config, region_unit: TempUnit) -> SettingsView {
 fn switch_taskbar(cfg: &mut Config, new: TaskbarMode, fx: &dyn Effects, dir: &Path) -> anyhow::Result<()> {
     let old = cfg.taskbar_mode;
     let old_saved = cfg.saved_taskbar.clone();
-    if fx.taskbar_hidden() {
+    let was_hidden = fx.taskbar_hidden();
+    if fx.quitting() {
+        anyhow::bail!("the app is quitting");
+    }
+    if was_hidden {
         // Without saved state, restoring would put back nothing known; use the present state.
         let saved = old_saved.clone().unwrap_or_else(|| fx.current_state());
         if let Err(e) = fx.restore(&saved) {
@@ -92,29 +98,33 @@ fn switch_taskbar(cfg: &mut Config, new: TaskbarMode, fx: &dyn Effects, dir: &Pa
     cfg.saved_taskbar = Some(fx.current_state());
     if let Err(e) = cfg.save(dir) {
         cfg.saved_taskbar = old_saved;
-        reapply(cfg, old, fx, dir);
+        reapply(cfg, old, was_hidden, fx, dir);
         return Err(e.context("saving the taskbar state"));
     }
     match fx.apply_hide(new) {
         Ok(()) => Ok(()),
         Err(e) => {
-            reapply(cfg, old, fx, dir);
+            reapply(cfg, old, was_hidden, fx, dir);
             Err(e.context(format!("hiding the taskbar ({new:?})")))
         }
     }
 }
 
-/// After a failed switch: hide in the old mode again; if that fails, record that nothing is
-/// hidden so a later start or the watchdog never "restores" a state that was never changed.
-fn reapply(cfg: &mut Config, old: TaskbarMode, fx: &dyn Effects, dir: &Path) {
-    if let Err(e) = fx.apply_hide(old) {
-        tracing::error!("settings: re-applying {old:?} failed: {e:#}");
-        if let Some(s) = cfg.saved_taskbar.as_mut() {
-            s.hidden_by_us = false;
+/// After a failed switch: hide in the old mode again, but only if the taskbar was hidden when
+/// the switch began. If it wasn't, or re-applying fails, record that nothing is hidden so a
+/// later start or the watchdog never "restores" a state that was never changed.
+fn reapply(cfg: &mut Config, old: TaskbarMode, was_hidden: bool, fx: &dyn Effects, dir: &Path) {
+    if was_hidden {
+        match fx.apply_hide(old) {
+            Ok(()) => return,
+            Err(e) => tracing::error!("settings: re-applying {old:?} failed: {e:#}"),
         }
-        if let Err(save) = cfg.save(dir) {
-            tracing::error!("settings: saving the not-hidden state: {save:#}");
-        }
+    }
+    if let Some(s) = cfg.saved_taskbar.as_mut() {
+        s.hidden_by_us = false;
+    }
+    if let Err(save) = cfg.save(dir) {
+        tracing::error!("settings: saving the not-hidden state: {save:#}");
     }
 }
 
@@ -152,6 +162,9 @@ pub fn apply_patch(cfg: &mut Config, patch: &SettingsPatch, fx: &dyn Effects, di
 struct RealEffects<'a>(&'a AppHandle);
 
 impl Effects for RealEffects<'_> {
+    fn quitting(&self) -> bool {
+        taskbar::quitting()
+    }
     fn taskbar_hidden(&self) -> bool {
         taskbar::hidden_mode().is_some()
     }
@@ -222,19 +235,30 @@ pub async fn open_settings(app: AppHandle) -> Result<(), String> {
     show_settings(&app).map_err(|e| e.to_string())
 }
 
+fn focus_settings(w: &WebviewWindow) -> tauri::Result<()> {
+    let _ = w.unminimize();
+    let _ = w.show();
+    w.set_focus()
+}
+
 fn show_settings(app: &AppHandle) -> tauri::Result<()> {
     if let Some(w) = app.get_webview_window(SETTINGS_LABEL) {
-        let _ = w.unminimize();
-        let _ = w.show();
-        return w.set_focus();
+        return focus_settings(&w);
     }
-    WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
+    let built = WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
         .title(format!("{} Settings", config::APP_NAME))
         .inner_size(420.0, 360.0)
         .resizable(false)
         .maximizable(false)
-        .build()?;
-    Ok(())
+        .build();
+    match built {
+        Ok(_) => Ok(()),
+        // A concurrent open created it between our check and build (duplicate label): focus theirs.
+        Err(e) => match app.get_webview_window(SETTINGS_LABEL) {
+            Some(w) => focus_settings(&w),
+            None => Err(e),
+        },
+    }
 }
 
 /// The dock's right-click menu (outside tiles that own a menu): a native popup.
@@ -280,6 +304,7 @@ mod tests {
         calls: RefCell<Vec<String>>,
         fail_hide: RefCell<Vec<TaskbarMode>>,
         fail_autostart: bool,
+        quit: bool,
     }
     impl Fake {
         fn hidden() -> Fake {
@@ -292,6 +317,9 @@ mod tests {
         }
     }
     impl Effects for Fake {
+        fn quitting(&self) -> bool {
+            self.quit
+        }
         fn taskbar_hidden(&self) -> bool {
             *self.hidden.borrow()
         }
@@ -460,5 +488,29 @@ mod tests {
         let on_disk = Config::load(d.path());
         assert!(!on_disk.launch_at_login);
         assert_eq!(on_disk.weather.unit, Some(TempUnit::C));
+    }
+
+    #[test]
+    fn quit_requested_before_the_switch_never_hides_and_changes_nothing() {
+        let d = tempdir().unwrap();
+        let fx = Fake { quit: true, ..Fake::hidden() };
+        let mut c = cfg_hidden();
+        let patch = SettingsPatch { taskbar_mode: Some(TaskbarMode::AutoHide), ..Default::default() };
+        assert!(apply_patch(&mut c, &patch, &fx, d.path()).is_err());
+        assert!(fx.log().is_empty(), "no restore, no hide: {:?}", fx.log());
+        assert_eq!(c.taskbar_mode, TaskbarMode::HideCompletely);
+    }
+
+    #[test]
+    fn failed_switch_does_not_rehide_when_the_taskbar_was_not_hidden_at_entry() {
+        let d = tempdir().unwrap();
+        let fx = Fake::default();
+        fx.fail_hide.borrow_mut().push(TaskbarMode::AutoHide);
+        let mut c = Config::default();
+        let patch = SettingsPatch { taskbar_mode: Some(TaskbarMode::AutoHide), ..Default::default() };
+        assert!(apply_patch(&mut c, &patch, &fx, d.path()).is_err());
+        assert_eq!(fx.log(), vec!["state", "hide AutoHide"], "no re-hide in the old mode");
+        assert!(!c.saved_taskbar.as_ref().unwrap().hidden_by_us);
+        assert!(!Config::load(d.path()).saved_taskbar.unwrap().hidden_by_us);
     }
 }
