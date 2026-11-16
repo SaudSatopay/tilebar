@@ -10,6 +10,11 @@
      tiles; text sits on tiles, whose fill brings the total behind text to ~0.53 (≈ 0.47 + 0.14). */
   --dock-bg: rgb(14 28 32 / 0.40);
   --dock-rim: rgb(255 255 255 / 0.07);
+  /* Popover glass: the dock's tint, darker and more opaque, since the popover floats over any
+     window (on a light one the dock's tint went mid-grey). Over white it is ~rgb(50 62 65):
+     text-1 11:1, text-2 5.1:1, and the popover's tertiary text, raised from 0.45, 4.9:1. */
+  --popover-bg: rgb(14 28 32 / 0.85);
+  --popover-text-3: rgb(255 255 255 / 0.58);
 
   /* Tiles */
   --tile-gap: 6px;
