@@ -88,6 +88,11 @@ pub fn is_shell_ui_window(hwnd: isize) -> bool {
     is_shell_ui(&class, &exe)
 }
 
+/// Whether `hwnd` is the desktop (`Progman` / `WorkerW`).
+pub fn is_desktop_window(hwnd: isize) -> bool {
+    is_desktop(&class_name(HWND(hwnd as _)))
+}
+
 /// Whether `hwnd` belongs to this process.
 pub fn is_ours(hwnd: isize) -> bool {
     window_pid(HWND(hwnd as _)) == unsafe { GetCurrentProcessId() }

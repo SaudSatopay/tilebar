@@ -40,6 +40,11 @@ const RETENTION_DAYS: u32 = 90;
 const MAX_PENDING: usize = 4096;
 /// Longest the quit path waits for the final flush.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+/// More wall-clock time than this between two looks at the clock (the tick is 30 s) means the
+/// machine slept unseen or the clock was set forward: the gap is not counted.
+const MAX_GAP: ChronoDuration = ChronoDuration::seconds(90);
+/// A clock reading this far behind the last one is a clock set back; less is queue jitter.
+const BACKWARD_SLACK: ChronoDuration = ChronoDuration::seconds(5);
 
 /// `WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK`.
 const WTS_SESSION_LOCK: u32 = 0x7;
@@ -49,7 +54,8 @@ const PBT_APMSUSPEND: u32 = 0x4;
 const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
 
 enum Msg {
-    Shell(ShellMsg),
+    /// A shell message and when the forwarder received it (closer to the event than the worker).
+    Shell(ShellMsg, DateTime<Local>),
     /// Flush, then end the thread; the sender is told when the flush is done.
     Quit(Option<SyncSender<()>>),
 }
@@ -76,7 +82,7 @@ impl Service for ScreenTimeService {
         let forward = tx.clone();
         std::thread::Builder::new().name("screentime-shell".into()).spawn(move || {
             for msg in shell {
-                if forward.send(Msg::Shell(msg)).is_err() {
+                if forward.send(Msg::Shell(msg, Local::now())).is_err() {
                     break;
                 }
             }
@@ -109,6 +115,10 @@ struct Engine {
     idle: bool,
     locked: bool,
     asleep: bool,
+    /// The desktop or shell UI (Start, taskbar) is in front: no app is being used.
+    shell: bool,
+    /// The last clock reading seen by [`Engine::guard`].
+    last_look: DateTime<Local>,
     /// When idleness was last evaluated: input is known to have been recent at that time, so
     /// back-dating "went idle" never reaches before it (media may have been the reason before).
     last_check: DateTime<Local>,
@@ -116,15 +126,38 @@ struct Engine {
 
 impl Engine {
     fn new(now: DateTime<Local>) -> Self {
-        Engine { tracker: Tracker::default(), idle: false, locked: false, asleep: false, last_check: now }
+        Engine { tracker: Tracker::default(), idle: false, locked: false, asleep: false, shell: false, last_look: now, last_check: now }
     }
 
     fn away(&self) -> bool {
-        self.idle || self.locked || self.asleep
+        self.idle || self.locked || self.asleep || self.shell
     }
 
+    /// A real app took the foreground (after the desktop or shell UI, this ends the pause).
     fn foreground(&mut self, app: &str, now: DateTime<Local>) {
         self.tracker.on_foreground(app, now);
+        self.transition(now, |e| e.shell = false);
+    }
+
+    /// The desktop or shell UI took the foreground: nothing counts until an app does.
+    fn shell_ui(&mut self, now: DateTime<Local>) {
+        self.transition(now, |e| e.shell = true);
+    }
+
+    /// Looks at the clock. A reading far ahead of the last one (sleep with no suspend event, clock
+    /// set forward) or behind it (clock set back) is not counted: the running segment ends at the
+    /// last good reading and restarts at `now`.
+    fn guard(&mut self, now: DateTime<Local>) {
+        let gap = now - self.last_look;
+        if gap > MAX_GAP || gap < -BACKWARD_SLACK {
+            let from = self.last_look;
+            self.tracker.skip(from, now);
+            self.last_check = now;
+        } else if gap < ChronoDuration::zero() {
+            // Queue jitter: an event stamped a moment before the last look.
+            return;
+        }
+        self.last_look = now;
     }
 
     /// Applies `change`, then tells the tracker if that made the user go away or come back, at `at`.
@@ -187,9 +220,10 @@ fn run(ctx: ServiceCtx, rx: Receiver<Msg>) {
     loop {
         let wait = next_tick.saturating_duration_since(Instant::now());
         match rx.recv_timeout(wait) {
-            Ok(Msg::Shell(m)) => worker.on_shell(m),
+            Ok(Msg::Shell(m, at)) => worker.on_shell(m, at),
             Ok(Msg::Quit(ack)) => {
-                worker.flush(Local::now());
+                let now = worker.look();
+                worker.flush(now);
                 if let Some(ack) = ack {
                     let _ = ack.send(());
                 }
@@ -199,7 +233,8 @@ fn run(ctx: ServiceCtx, rx: Receiver<Msg>) {
             Err(RecvTimeoutError::Disconnected) => return,
         }
         if Instant::now() >= next_tick {
-            next_tick += TICK;
+            // After a long sleep, skip the missed ticks instead of running them all.
+            next_tick = (next_tick + TICK).max(Instant::now());
             worker.tick();
         }
     }
@@ -219,17 +254,25 @@ struct Worker {
 
 impl Worker {
     fn start_up(&mut self) {
-        let now = Local::now();
+        let now = self.look();
         self.purge_if_new_day(now);
         self.publish(now);
         let hwnd = unsafe { GetForegroundWindow() };
-        self.on_foreground(hwnd.0 as isize);
+        self.on_foreground(hwnd.0 as isize, now);
     }
 
-    fn on_shell(&mut self, msg: ShellMsg) {
+    /// The current time, after checking the clock for jumps.
+    fn look(&mut self) -> DateTime<Local> {
         let now = Local::now();
+        self.engine.guard(now);
+        now
+    }
+
+    fn on_shell(&mut self, msg: ShellMsg, at: DateTime<Local>) {
+        self.engine.guard(at);
+        let now = at;
         match msg {
-            ShellMsg::Foreground(hwnd) => self.on_foreground(hwnd),
+            ShellMsg::Foreground(hwnd) => self.on_foreground(hwnd, now),
             ShellMsg::Session(WTS_SESSION_LOCK) => {
                 self.engine.set_locked(true, now);
                 self.flush(now);
@@ -247,17 +290,24 @@ impl Worker {
         }
     }
 
-    fn on_foreground(&mut self, hwnd: isize) {
-        let now = Local::now();
+    fn on_foreground(&mut self, hwnd: isize, now: DateTime<Local>) {
         // Input that ended idleness usually comes with a window change; don't wait for the tick.
         self.check_idle(now);
-        if hwnd == 0 {
+        if hwnd == 0 || enumerate::is_ours(hwnd) {
+            // Our popover or settings: transient, the previous app keeps counting.
             return;
         }
-        // Not taskbar-eligible (shell UI, tool windows) or one of ours: the previous app stays in front.
-        let Some(window) = enumerate::probe(hwnd) else { return };
-        let name = self.name_for(&window);
-        self.engine.foreground(&name, now);
+        let window = enumerate::probe(hwnd);
+        let shell_or_desktop =
+            window.is_none() && (enumerate::is_shell_ui_window(hwnd) || enumerate::is_desktop_window(hwnd));
+        match front_action(window.is_some(), shell_or_desktop) {
+            Front::App => {
+                let name = self.name_for(&window.expect("an app window was probed"));
+                self.engine.foreground(&name, now);
+            }
+            Front::Inactive => self.engine.shell_ui(now),
+            Front::Ignore => {}
+        }
     }
 
     fn check_idle(&mut self, now: DateTime<Local>) {
@@ -265,7 +315,7 @@ impl Worker {
     }
 
     fn tick(&mut self) {
-        let now = Local::now();
+        let now = self.look();
         self.check_idle(now);
         self.ticks += 1;
         if self.ticks % 2 == 0 {
@@ -333,6 +383,27 @@ impl Worker {
             .unwrap_or_else(|| "Unknown".to_owned());
         self.names.insert(w.app_key.clone(), name.clone());
         name
+    }
+}
+
+/// What a foreground change to a window that is not ours means.
+#[derive(Debug, PartialEq, Eq)]
+enum Front {
+    /// A real app: it counts.
+    App,
+    /// The desktop or shell UI: no app is in use, nothing counts.
+    Inactive,
+    /// Anything else (tool windows and the like): the previous app stays in front.
+    Ignore,
+}
+
+fn front_action(is_app_window: bool, is_shell_or_desktop: bool) -> Front {
+    if is_app_window {
+        Front::App
+    } else if is_shell_or_desktop {
+        Front::Inactive
+    } else {
+        Front::Ignore
     }
 }
 
@@ -412,6 +483,100 @@ mod tests {
         e.set_locked(true, t(10, 10, 0));
         e.check_idle(t(10, 11, 0), 0, false);
         assert_eq!(secs(&mut e, t(10, 20, 0), "A"), 600);
+    }
+
+    #[test]
+    fn desktop_and_shell_ui_stop_the_clock_until_an_app_returns() {
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.shell_ui(t(10, 10, 0));
+        e.shell_ui(t(10, 15, 0));
+        e.foreground("B", t(10, 30, 0));
+        let segs = e.tracker.take_segments(t(10, 40, 0));
+        let of = |app: &str| segs.iter().filter(|s| s.app == app).map(|s| (s.end - s.start).num_seconds()).sum::<i64>();
+        assert_eq!((of("A"), of("B")), (600, 600));
+
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.shell_ui(t(10, 10, 0));
+        e.foreground("A", t(10, 30, 0));
+        assert_eq!(secs(&mut e, t(10, 40, 0), "A"), 600 + 600);
+    }
+
+    #[test]
+    fn mouse_movement_on_the_desktop_does_not_credit_the_closed_app() {
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.shell_ui(t(10, 10, 0));
+        e.check_idle(t(10, 11, 0), 0, false);
+        e.check_idle(t(10, 20, 0), 0, false);
+        assert_eq!(secs(&mut e, t(10, 30, 0), "A"), 600);
+    }
+
+    #[test]
+    fn front_changes_are_app_inactive_or_ignored() {
+        assert_eq!(front_action(true, false), Front::App);
+        assert_eq!(front_action(false, true), Front::Inactive);
+        assert_eq!(front_action(false, false), Front::Ignore);
+    }
+
+    #[test]
+    fn an_ignored_window_leaves_the_clock_running() {
+        // Our own windows and tool windows make no engine call at all: the app keeps counting.
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        assert_eq!(secs(&mut e, t(10, 10, 0), "A"), 600);
+    }
+
+    #[test]
+    fn a_gap_between_looks_is_away_time_not_app_time() {
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.guard(t(10, 0, 30));
+        // No suspend event; the next look is an hour later.
+        e.guard(t(11, 0, 30));
+        assert_eq!(secs(&mut e, t(11, 1, 0), "A"), 30 + 30);
+    }
+
+    #[test]
+    fn ordinary_ticks_and_small_jitter_change_nothing() {
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.guard(t(10, 0, 30));
+        e.guard(t(10, 0, 28));
+        e.guard(t(10, 1, 0));
+        e.guard(t(10, 1, 59));
+        assert_eq!(secs(&mut e, t(10, 2, 0), "A"), 120);
+    }
+
+    #[test]
+    fn a_clock_set_back_keeps_recorded_time_and_counts_on_from_the_new_time() {
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.guard(t(10, 0, 30));
+        e.guard(t(9, 0, 40)); // clock set back an hour
+        e.guard(t(9, 1, 10));
+        // 10:00:00-10:00:30 kept; 09:00:40-09:02:00 counted afresh.
+        assert_eq!(secs(&mut e, t(9, 2, 0), "A"), 30 + 80);
+    }
+
+    #[test]
+    fn a_clock_set_forward_does_not_credit_the_jump() {
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.guard(t(10, 0, 30));
+        e.guard(t(13, 0, 40)); // clock set forward three hours
+        assert_eq!(secs(&mut e, t(13, 1, 0), "A"), 30 + 20);
+    }
+
+    #[test]
+    fn a_gap_while_away_changes_nothing() {
+        let mut e = Engine::new(t(10, 0, 0));
+        e.foreground("A", t(10, 0, 0));
+        e.set_locked(true, t(10, 5, 0));
+        e.guard(t(12, 0, 0));
+        e.set_locked(false, t(12, 1, 0));
+        assert_eq!(secs(&mut e, t(12, 2, 0), "A"), 300 + 60);
     }
 
     #[test]

@@ -96,6 +96,17 @@ impl Tracker {
         std::mem::take(&mut self.done)
     }
 
+    /// Time from `from` to `to` is not counted (the clock jumped, or the machine slept unseen):
+    /// the running segment ends at `from` and, if the user is present, restarts at `to`. Unlike
+    /// the back-dating guard, `to` may be earlier than `from` (clock set back).
+    pub fn skip(&mut self, from: DateTime<Local>, to: DateTime<Local>) {
+        self.close(from);
+        self.closed_at = None;
+        if self.app.is_some() && !self.inactive {
+            self.since = Some(to);
+        }
+    }
+
     fn not_before_closed(&self, at: DateTime<Local>) -> DateTime<Local> {
         self.closed_at.map_or(at, |c| c.max(at))
     }
@@ -221,6 +232,31 @@ mod tests {
         // Resumed "at 10:05", before the inactive point: counts from 10:10, not 10:05.
         tr.on_active(t(10, 5));
         assert_eq!(secs(&tr.take_segments(t(10, 20)), "A"), 600 + 600);
+    }
+
+    #[test]
+    fn skip_ends_the_segment_at_the_last_good_time_and_restarts_at_the_new_one() {
+        let mut tr = Tracker::default();
+        tr.on_foreground("A", t(10, 0));
+        tr.skip(t(10, 10), t(11, 0));
+        assert_eq!(secs(&tr.take_segments(t(11, 5)), "A"), 600 + 300);
+    }
+
+    #[test]
+    fn skip_backwards_restarts_at_the_earlier_time() {
+        let mut tr = Tracker::default();
+        tr.on_foreground("A", t(10, 0));
+        tr.skip(t(10, 10), t(9, 0));
+        assert_eq!(secs(&tr.take_segments(t(9, 5)), "A"), 600 + 300);
+    }
+
+    #[test]
+    fn skip_while_inactive_stays_inactive() {
+        let mut tr = Tracker::default();
+        tr.on_foreground("A", t(10, 0));
+        tr.on_inactive(t(10, 10));
+        tr.skip(t(10, 20), t(11, 0));
+        assert_eq!(secs(&tr.take_segments(t(11, 5)), "A"), 600);
     }
 
     #[test]
