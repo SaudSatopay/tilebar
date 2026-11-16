@@ -1,3 +1,4 @@
+mod apps;
 mod config;
 mod emit;
 mod services;
@@ -88,10 +89,12 @@ pub fn run() {
     // One flag for services and the fullscreen watcher: managed for the shell, cloned into ServiceCtx.
     let paused = Arc::new(AtomicBool::new(false));
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::init());
+    // `http://dockimg.localhost/{icon,art}/<hash>.png`.
+    apps::icons::register_protocol(builder)
         .manage(snapshots.clone())
         .manage(services::Paused(paused.clone()))
         .manage(Mutex::new(cfg.clone()))
@@ -107,8 +110,10 @@ pub fn run() {
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),
                 paused: paused.clone(),
             };
-            // Widget services are registered by later tasks.
-            let all: Vec<Arc<dyn services::Service>> = Vec::new();
+            let apps = Arc::new(apps::AppsService::new());
+            // Managed so the apps commands can reach its windows and last foreground window.
+            app.manage(apps.clone());
+            let all: Vec<Arc<dyn services::Service>> = vec![apps];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })

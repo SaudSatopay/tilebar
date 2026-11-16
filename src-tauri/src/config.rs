@@ -81,6 +81,9 @@ pub struct Config {
     pub version: u32,
     pub layout: Vec<String>,
     pub pinned: Vec<PinnedApp>,
+    /// Whether `pinned` was ever seeded from Windows' taskbar pins (first run only), so an
+    /// emptied list stays empty.
+    pub pins_seeded: bool,
     pub taskbar_mode: TaskbarMode,
     pub weather: WeatherSettings,
     pub launch_at_login: bool,
@@ -93,6 +96,7 @@ impl Default for Config {
             version: 1,
             layout: Config::default_layout(),
             pinned: Vec::new(),
+            pins_seeded: false,
             taskbar_mode: TaskbarMode::default(),
             weather: WeatherSettings::default(),
             launch_at_login: false,
@@ -203,6 +207,7 @@ mod tests {
         c.weather.city = Some(City { name: "Oslo".into(), lat: 59.9, lon: 10.7 });
         c.weather.unit = Some(TempUnit::F);
         c.pinned.push(PinnedApp { id: "a".into(), name: "A".into(), target: LaunchTarget::Aumid("x!y".into()) });
+        c.pins_seeded = true;
         c.saved_taskbar = Some(SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false, pid: 4242 });
         c.save(d.path()).unwrap();
         assert!(!d.path().join("config.json.tmp").exists());
@@ -229,6 +234,7 @@ mod tests {
         assert!(c.launch_at_login);
         assert_eq!(c.taskbar_mode, TaskbarMode::HideCompletely);
         assert!(c.pinned.is_empty());
+        assert!(!c.pins_seeded);
         assert!(!d.path().join("config.json.bad").exists());
     }
     #[test]
