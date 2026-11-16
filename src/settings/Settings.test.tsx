@@ -71,3 +71,11 @@ test('a failed update shows the error and resyncs from get_settings', async () =
   expect(await screen.findByRole('alert')).toHaveTextContent('could not hide the taskbar');
   expect(screen.getByRole('radio', { name: /Hide completely/ })).toBeChecked();
 });
+
+// Final review S1 (spec §5.7).
+test('"Restore taskbar & quit" quits through the same command as the dock menu', async () => {
+  render(<SettingsRoot />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Restore taskbar & quit' }));
+  await waitFor(() => expect(calls.map(([n]) => n)).toContain('quit_and_restore'));
+  expect(updates()).toEqual([]);
+});

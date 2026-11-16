@@ -92,6 +92,14 @@ export function SettingsRoot() {
         />
         Launch at login
       </label>
+
+      <button
+        type="button"
+        className={s.quit}
+        onClick={() => cmd.quitAndRestore().catch((e) => setError(String(e)))}
+      >
+        Restore taskbar &amp; quit
+      </button>
     </main>
   );
 }

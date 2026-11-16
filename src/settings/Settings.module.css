@@ -25,3 +25,6 @@
 .result { width: 100%; text-align: left; padding: 6px 8px; border: 0; background: none; font: inherit; cursor: pointer; }
 .result:hover, .result:focus-visible { background: #e6f0ff; }
 .error { margin: 0; padding: 6px 8px; border-radius: 4px; background: #fde7e9; color: #a4262c; }
+/* Pinned to the bottom: the way out, the same as the dock menu's. */
+.quit { margin-top: auto; align-self: flex-start; padding: 5px 12px; border: 1px solid #bbb; border-radius: 4px; background: #fff; font: inherit; cursor: pointer; }
+.quit:hover, .quit:focus-visible { background: #e6f0ff; }
