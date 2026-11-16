@@ -45,7 +45,10 @@ export function mediaCommand(cmd: MediaCmd): Promise<void> {
   return invoke<void>('media_command', { cmd });
 }
 
-/** Polls Claude plan usage now, even when idle (the Claude popover's Refresh button). */
+/**
+ * Polls Claude plan usage now, even when idle (the Claude popover's Refresh button). Rust skips it
+ * when the last successful poll is under 10 s old; opening the popover polls by itself.
+ */
 export function refreshClaude(): Promise<void> {
   return invoke<void>('refresh_claude');
 }

@@ -29,6 +29,12 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const TICK: Duration = Duration::from_secs(30);
 /// No input for longer than this counts as away: no polling.
 const IDLE_LIMIT_MS: u64 = 180_000;
+/// Opening the popover polls only if the last successful poll is older than this...
+const OPEN_REFRESH_AGE: Duration = Duration::from_secs(60);
+/// ...the Refresh button only if it is older than this...
+const BUTTON_REFRESH_AGE: Duration = Duration::from_secs(10);
+/// ...and neither within this long of the last request, successful or not.
+const MIN_REQUEST_GAP: Duration = Duration::from_secs(10);
 const WEEK_MS: i64 = 7 * 24 * 3_600_000;
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
@@ -115,8 +121,28 @@ fn window_start(weekly: &Limit) -> i64 {
     weekly.resets_at - WEEK_MS
 }
 
+/// Why a poll is asked for outside the 5-minute schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshReason {
+    /// The Claude popover opened (spec §5.5).
+    PopoverOpen,
+    /// The popover's Refresh button.
+    Button,
+}
+
+/// Whether an asked-for poll runs (one debounce for both reasons): only when the last
+/// successful poll is older than the reason's minimum age (60 s on open, 10 s for the button)
+/// and the last request, failed or not, at least [`MIN_REQUEST_GAP`] ago. `None`: never.
+fn refresh_due(reason: RefreshReason, since_success: Option<Duration>, since_request: Option<Duration>) -> bool {
+    let min_age = match reason {
+        RefreshReason::PopoverOpen => OPEN_REFRESH_AGE,
+        RefreshReason::Button => BUTTON_REFRESH_AGE,
+    };
+    since_success.is_none_or(|d| d >= min_age) && since_request.is_none_or(|d| d >= MIN_REQUEST_GAP)
+}
+
 enum Msg {
-    Refresh,
+    Refresh(RefreshReason),
     Stop,
 }
 
@@ -129,10 +155,11 @@ pub struct ClaudeService {
 }
 
 impl ClaudeService {
-    /// Asks the poll thread for an immediate poll, regardless of idle or paused.
-    pub fn refresh(&self) {
+    /// Asks the poll thread for a poll now, regardless of idle or paused, unless [`refresh_due`]
+    /// says the last one is recent enough. A no-op while the service isn't running.
+    pub fn refresh(&self, reason: RefreshReason) {
         if let Some(tx) = self.tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            let _ = tx.send(Msg::Refresh);
+            let _ = tx.send(Msg::Refresh(reason));
         }
     }
 }
@@ -187,15 +214,21 @@ fn poll_loop(
     fetcher: &dyn UsageFetcher,
 ) {
     let mut last_poll: Option<Instant> = None;
+    // The last poll that came back `Ok`, for the refresh debounce.
+    let mut last_ok: Option<Instant> = None;
     let mut forced = false;
     loop {
         let due = last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL);
         let active = !ctx.paused.load(Ordering::Relaxed) && idle_ms() <= IDLE_LIMIT_MS;
         if forced || (due && active) {
-            last_poll = Some(Instant::now());
+            let started = Instant::now();
+            last_poll = Some(started);
             let prev = shared.state.lock().unwrap_or_else(PoisonError::into_inner).clone();
             let now_ms = chrono::Utc::now().timestamp_millis();
             let next = poll_once(read_credentials_file().as_deref(), now_ms, fetcher, &prev);
+            if next.status == ClaudeStatus::Ok {
+                last_ok = Some(started);
+            }
             shared.update(|s| {
                 // The scan thread may have published a newer top model while the request ran.
                 let top = s.top_model.take();
@@ -208,7 +241,12 @@ fn poll_loop(
         }
         forced = false;
         match rx.recv_timeout(TICK) {
-            Ok(Msg::Refresh) => forced = true,
+            Ok(Msg::Refresh(reason)) => {
+                forced = refresh_due(reason, last_ok.map(|t| t.elapsed()), last_poll.map(|t| t.elapsed()));
+                if !forced {
+                    tracing::debug!("claude usage: {reason:?} refresh skipped, polled recently");
+                }
+            }
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
             Err(RecvTimeoutError::Timeout) => {}
         }
@@ -235,10 +273,11 @@ fn scan_loop(shared: Arc<Shared>, rx: Receiver<i64>) {
     }
 }
 
-/// Polls now, even when the user is idle or the dock is hidden (the popover's Refresh button).
+/// Polls now, even when the user is idle or the dock is hidden (the popover's Refresh button),
+/// unless the last successful poll is under 10 s old ([`refresh_due`]).
 #[tauri::command]
 pub fn refresh_claude(service: State<Arc<ClaudeService>>) {
-    service.refresh();
+    service.refresh(RefreshReason::Button);
 }
 
 #[cfg(test)]
@@ -324,6 +363,35 @@ mod tests {
     fn error_before_any_success_has_no_values() {
         let r = poll_once(Some(CREDS), 0, &Fake(FetchResult::Failed("x".into())), &ClaudeUsage::empty(ClaudeStatus::SignedOut));
         assert_eq!(r, ClaudeUsage::empty(ClaudeStatus::Error));
+    }
+
+    // Final review S2: opening the popover polls, debounced with the Refresh button.
+    #[test]
+    fn popover_open_polls_only_when_the_last_success_is_over_a_minute_old() {
+        let s = |n: u64| Some(Duration::from_secs(n));
+        assert!(refresh_due(RefreshReason::PopoverOpen, None, None), "never polled");
+        assert!(!refresh_due(RefreshReason::PopoverOpen, s(59), s(59)));
+        assert!(refresh_due(RefreshReason::PopoverOpen, s(60), s(60)));
+        assert!(refresh_due(RefreshReason::PopoverOpen, s(600), s(600)));
+    }
+
+    #[test]
+    fn the_refresh_button_may_poll_after_ten_seconds() {
+        let s = |n: u64| Some(Duration::from_secs(n));
+        assert!(!refresh_due(RefreshReason::Button, s(9), s(9)));
+        assert!(refresh_due(RefreshReason::Button, s(10), s(10)));
+        assert!(refresh_due(RefreshReason::Button, None, None));
+    }
+
+    #[test]
+    fn asked_for_polls_never_come_closer_than_ten_seconds_even_while_failing() {
+        let s = |n: u64| Some(Duration::from_secs(n));
+        // No success yet (or a stale one), but a request just went out and failed.
+        for reason in [RefreshReason::PopoverOpen, RefreshReason::Button] {
+            assert!(!refresh_due(reason, None, s(3)));
+            assert!(!refresh_due(reason, s(900), s(9)));
+            assert!(refresh_due(reason, s(900), s(10)));
+        }
     }
 
     #[test]

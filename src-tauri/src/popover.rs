@@ -11,7 +11,7 @@
 //! Unlike the dock, the popover is a normal focusable window: Tauri's `show()` / `hide()` /
 //! `set_focus()` are right here, and holding focus is what lets it close on an outside click.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,8 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORIN
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
 
 use crate::emit::SnapshotStore;
+use crate::services::Service;
+use crate::services::claude::{ClaudeService, RefreshReason};
 use crate::shell::geometry::Rect;
 
 const LABEL: &str = "popover";
@@ -157,11 +159,22 @@ fn show(app: &AppHandle, widget: String, anchor: AnchorRect) -> anyhow::Result<(
     let work = work_area_at(center).context("no monitor at the anchor")?;
     *current() = Some(Current { widget: widget.clone(), anchor, work, scale, pending: !visible });
 
+    refresh_on_open(app, &widget);
     let payload = PopoverShow { widget };
     // The snapshot covers a popover webview that (re)loads after this emit.
     app.state::<SnapshotStore>().set(SHOW_EVENT, serde_json::to_value(&payload)?);
     app.emit_to(LABEL, SHOW_EVENT, &payload)?;
     Ok(())
+}
+
+/// Spec §5.5: the Claude popover polls usage on open. The service debounces it (no poll when
+/// the last success is under a minute old) and only queues it here, so nothing waits.
+fn refresh_on_open(app: &AppHandle, widget: &str) {
+    if let Some(claude) = app.try_state::<Arc<ClaudeService>>()
+        && claude.widget_id() == widget
+    {
+        claude.refresh(RefreshReason::PopoverOpen);
+    }
 }
 
 /// The popover's rendered content size for `widget`, in CSS px. Sizes the window to it, centered
