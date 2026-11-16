@@ -91,6 +91,52 @@ pub fn startup_action(saved: Option<&SavedTaskbar>, watchdog_restored: bool) -> 
     }
 }
 
+/// What happened before a hide, which decides where its `was_autohide` comes from.
+#[derive(Debug, Clone, Copy)]
+pub enum Before<'a> {
+    /// Startup. `restore_ok`: whether restoring `prev` (a run that left the taskbar hidden)
+    /// worked, or `None` when nothing needed restoring. `trays`: taskbar windows found after it.
+    Startup { prev: Option<&'a SavedTaskbar>, restore_ok: Option<bool>, trays: usize },
+    /// A mode switch while running. `hidden_with`: the saved state this process hid the taskbar
+    /// with, if it has it hidden.
+    ModeSwitch { hidden_with: Option<&'a SavedTaskbar> },
+}
+
+/// Where the `was_autohide` to save (and restore at quit) comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasAutohide {
+    /// The live `ABM_GETSTATE`: nothing of ours is in it.
+    Live,
+    /// This saved value: the live state may still hold our own auto-hide (a restore failed, or
+    /// was only just undone), and saving that would make quit write it into StuckRects3.
+    Known(bool),
+    /// Don't hide this run: with no taskbar windows the live state can't be trusted.
+    DontHide,
+}
+
+impl WasAutohide {
+    /// The value to use, given the live one; `None` means don't hide.
+    pub fn resolve(self, live: bool) -> Option<bool> {
+        match self {
+            WasAutohide::Live => Some(live),
+            WasAutohide::Known(v) => Some(v),
+            WasAutohide::DontHide => None,
+        }
+    }
+}
+
+/// The one rule for which `was_autohide` a hide saves and later restores (spec §5.3, §14): the
+/// saved value whenever the live state may be ours, the live state only when it can't be.
+pub fn was_autohide_source(before: Before<'_>) -> WasAutohide {
+    match before {
+        Before::Startup { trays: 0, .. } => WasAutohide::DontHide,
+        Before::Startup { prev: Some(prev), restore_ok: Some(false), .. } => WasAutohide::Known(prev.was_autohide),
+        Before::Startup { .. } => WasAutohide::Live,
+        Before::ModeSwitch { hidden_with: Some(saved) } => WasAutohide::Known(saved.was_autohide),
+        Before::ModeSwitch { hidden_with: None } => WasAutohide::Live,
+    }
+}
+
 /// What quit writes back: a clean shutdown if the restore worked, otherwise "still hidden,
 /// unclean", so the watchdog redoes the full (idempotent) restore as soon as we exit.
 fn record_exit(saved: &mut SavedTaskbar, restored: bool) {
@@ -217,7 +263,9 @@ fn ops() -> MutexGuard<'static, ()> {
     OPS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The current taskbar state, to persist **before** [`apply_hide`] changes anything.
+/// The current taskbar state, with `was_autohide` read live from `ABM_GETSTATE`. Persist it
+/// **before** [`apply_hide`] changes anything, with `was_autohide` replaced as
+/// [`was_autohide_source`] says (the live read may be our own auto-hide).
 pub fn current_state() -> SavedTaskbar {
     SavedTaskbar {
         was_autohide: abm_getstate() & ABS_AUTOHIDE != 0,
@@ -237,10 +285,13 @@ pub fn hidden_mode() -> Option<TaskbarMode> {
     mode_from_code(HIDDEN_MODE.load(Ordering::Acquire))
 }
 
-/// Hides the taskbar. Persist [`current_state`] first. "Hide completely": auto-hide, the guard
-/// hook, then `SW_HIDE` on every tray. "Auto-hide": auto-hide only. To switch modes, call
-/// [`restore`] first. Fails, changing nothing, if "Hide completely" can't have its guard.
-pub fn apply_hide(mode: TaskbarMode) -> anyhow::Result<()> {
+/// Hides the taskbar. Persist the state first, and pass its `was_autohide` (chosen by
+/// [`was_autohide_source`]): it is what every restore in this process puts back, so the live
+/// state, which may still be our own auto-hide, is never re-read here. "Hide completely":
+/// auto-hide, the guard hook, then `SW_HIDE` on every tray. "Auto-hide": auto-hide only. To
+/// switch modes, call [`restore`] first. Fails, changing nothing, if "Hide completely" can't
+/// have its guard.
+pub fn apply_hide(mode: TaskbarMode, was_autohide: bool) -> anyhow::Result<()> {
     let _ops = ops();
     // QUITTING is set before quit_and_restore takes this lock, so a hide that gets here first is
     // restored by that quit, and one that comes after it never hides what nothing will restore.
@@ -250,10 +301,7 @@ pub fn apply_hide(mode: TaskbarMode) -> anyhow::Result<()> {
     if mode == TaskbarMode::HideCompletely && msgwindow::msg_hwnd() == 0 {
         anyhow::bail!("the shell message thread is not running, so the guard hook can't be installed");
     }
-    if hidden_mode().is_none() {
-        // What restore puts back: the state right before the first hide.
-        WAS_AUTOHIDE.store(abm_getstate() & ABS_AUTOHIDE != 0, Ordering::Release);
-    }
+    WAS_AUTOHIDE.store(was_autohide, Ordering::Release);
     abm_setstate(ABS_AUTOHIDE);
     let mut hidden = 0;
     if mode == TaskbarMode::HideCompletely {
@@ -273,8 +321,9 @@ pub fn apply_hide(mode: TaskbarMode) -> anyhow::Result<()> {
 
 /// Puts the taskbar back as `saved` describes: guard off, `ABM_SETSTATE`, `SW_SHOW` on every
 /// tray, and the StuckRects3 auto-hide bit. Works without the guard ever having run in this
-/// process (the watchdog, startup crash recovery). Every step runs; an error means only the
-/// StuckRects3 check or fix failed.
+/// process (the watchdog, startup crash recovery). Every step runs; an error means the result
+/// check (auto-hide state, tray visibility, trays present) or the StuckRects3 fix failed, so the
+/// live auto-hide may still be ours.
 pub fn restore(saved: &SavedTaskbar) -> anyhow::Result<()> {
     let _ops = ops();
     HIDDEN_MODE.store(NOT_HIDDEN, Ordering::Release);
@@ -326,25 +375,32 @@ pub fn rehide(mode: TaskbarMode) {
 }
 
 /// Startup (spec §5.3): restore what a crashed run left hidden (unless its watchdog already
-/// did), show any tray still hidden, start the watchdog, persist the current state, then
-/// hide. Nothing is hidden unless the watchdog runs and the state is saved; on error the
-/// taskbar is left as it is.
+/// did), show any tray still hidden, start the watchdog, persist the state, then hide. Nothing
+/// is hidden unless the watchdog runs and the state is saved; on error the taskbar is left as
+/// it is. The saved `was_autohide` follows [`was_autohide_source`]: after a failed restore it
+/// is the last run's, never the live state (which may still be our auto-hide); with no tray
+/// windows nothing is hidden this run and the config is left alone.
 pub fn startup(cfg: &mut Config, dir: &Path) -> anyhow::Result<()> {
-    let prev = cfg.saved_taskbar.as_ref();
-    let watchdog_restored = prev.is_some_and(|p| p.pid != 0 && restored_marker(dir, p.pid).exists());
-    match (startup_action(prev, watchdog_restored), prev) {
+    let prev = cfg.saved_taskbar.clone();
+    let watchdog_restored = prev.as_ref().is_some_and(|p| p.pid != 0 && restored_marker(dir, p.pid).exists());
+    let restore_ok = match (startup_action(prev.as_ref(), watchdog_restored), prev.as_ref()) {
         (StartupAction::RestoreThenProceed, Some(prev)) => {
             tracing::warn!("taskbar: the last run left it hidden without a clean shutdown; restoring {prev:?} first");
-            if let Err(e) = restore(prev) {
-                tracing::error!("taskbar: startup restore: {e:#}");
+            let restored = restore(prev);
+            if let Err(e) = &restored {
+                tracing::error!(
+                    "taskbar: startup restore: {e:#}; keeping the last run's auto-hide ({}) as the user's",
+                    prev.was_autohide
+                );
             }
+            Some(restored.is_ok())
         }
         _ if watchdog_restored => {
             tracing::info!("taskbar: the watchdog already restored it after the last run; keeping the current state");
+            None
         }
-        _ => {}
-    }
-    remove_restored_markers(dir);
+        _ => None,
+    };
     // Explorer never SW_HIDEs its own trays, so a hidden one is a dead run's leftover with no
     // saved state to restore it from (e.g. the config was lost).
     let shown = show_hidden_trays();
@@ -355,10 +411,21 @@ pub fn startup(cfg: &mut Config, dir: &Path) -> anyhow::Result<()> {
             abm_getstate()
         );
     }
+    let trays = trays().len();
+    let source = was_autohide_source(Before::Startup { prev: prev.as_ref(), restore_ok, trays });
+    let mut state = current_state();
+    let Some(was_autohide) = source.resolve(state.was_autohide) else {
+        // ABM_GETSTATE goes to Shell_TrayWnd: without it the live state is unknown, and saving
+        // it could make quit write a wrong auto-hide bit into StuckRects3. The config and any
+        // watchdog marker stay as they are for the next start.
+        anyhow::bail!("no taskbar windows (Explorer not running?); not hiding the taskbar this run");
+    };
+    state.was_autohide = was_autohide;
+    remove_restored_markers(dir);
     watchdog::spawn().context("starting the watchdog")?;
-    cfg.saved_taskbar = Some(current_state());
+    cfg.saved_taskbar = Some(state);
     cfg.save(dir).context("saving the taskbar state")?;
-    if let Err(e) = apply_hide(cfg.taskbar_mode) {
+    if let Err(e) = apply_hide(cfg.taskbar_mode, was_autohide) {
         // Nothing was hidden: don't let a later start or the watchdog "restore" this state.
         if let Some(s) = cfg.saved_taskbar.as_mut() {
             s.hidden_by_us = false;
@@ -760,6 +827,64 @@ mod tests {
         assert_eq!(m, Mismatch { autohide_wrong: true, hidden_trays: vec![], no_trays: true });
         assert_eq!(restore_mismatch(0, false, &[false, false]).unwrap().hidden_trays, vec![0, 1]);
     }
+    // Final review C1: a failed restore must never make our own auto-hide the user's.
+    #[test]
+    fn fresh_start_reads_the_live_state() {
+        assert_eq!(was_autohide_source(Before::Startup { prev: None, restore_ok: None, trays: 2 }), WasAutohide::Live);
+        // A clean last run (or one the watchdog already restored) needed no restore either.
+        let clean = saved(false, true);
+        assert_eq!(
+            was_autohide_source(Before::Startup { prev: Some(&clean), restore_ok: None, trays: 1 }),
+            WasAutohide::Live
+        );
+    }
+    #[test]
+    fn startup_after_a_successful_restore_reads_the_live_state() {
+        let prev = SavedTaskbar { was_autohide: true, ..saved(true, false) };
+        assert_eq!(
+            was_autohide_source(Before::Startup { prev: Some(&prev), restore_ok: Some(true), trays: 2 }),
+            WasAutohide::Live
+        );
+    }
+    #[test]
+    fn startup_after_a_failed_restore_keeps_the_last_runs_value() {
+        // The live ABM state may still be our auto-hide: never take it as the user's.
+        for was in [false, true] {
+            let prev = SavedTaskbar { was_autohide: was, ..saved(true, false) };
+            assert_eq!(
+                was_autohide_source(Before::Startup { prev: Some(&prev), restore_ok: Some(false), trays: 2 }),
+                WasAutohide::Known(was)
+            );
+        }
+    }
+    #[test]
+    fn startup_without_tray_windows_does_not_hide() {
+        let prev = saved(true, false);
+        for restore_ok in [None, Some(true), Some(false)] {
+            assert_eq!(
+                was_autohide_source(Before::Startup { prev: Some(&prev), restore_ok, trays: 0 }),
+                WasAutohide::DontHide
+            );
+        }
+        assert_eq!(was_autohide_source(Before::Startup { prev: None, restore_ok: None, trays: 0 }), WasAutohide::DontHide);
+    }
+    #[test]
+    fn mode_switch_keeps_the_saved_value() {
+        for was in [false, true] {
+            let old = SavedTaskbar { was_autohide: was, ..saved(true, false) };
+            assert_eq!(was_autohide_source(Before::ModeSwitch { hidden_with: Some(&old) }), WasAutohide::Known(was));
+        }
+        // Not hidden by us (or no saved state): the live state is the user's own.
+        assert_eq!(was_autohide_source(Before::ModeSwitch { hidden_with: None }), WasAutohide::Live);
+    }
+    #[test]
+    fn known_value_overrides_the_live_one_in_the_state_to_save() {
+        let live = SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false, pid: 42 };
+        assert_eq!(WasAutohide::Known(false).resolve(live.was_autohide), Some(false));
+        assert_eq!(WasAutohide::Live.resolve(live.was_autohide), Some(true));
+        assert_eq!(WasAutohide::DontHide.resolve(live.was_autohide), None);
+    }
+
     #[test]
     fn restored_markers_are_named_by_pid_and_cleaned_up() {
         assert_eq!(restored_marker_name(1234), "watchdog-restored-1234");

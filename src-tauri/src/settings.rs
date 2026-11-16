@@ -54,9 +54,11 @@ pub trait Effects {
     fn taskbar_hidden(&self) -> bool;
     /// Whether a quit has begun (`quit_and_restore` is the single exit path).
     fn quitting(&self) -> bool;
+    /// The taskbar state now, `was_autohide` read live.
     fn current_state(&self) -> SavedTaskbar;
     fn restore(&self, saved: &SavedTaskbar) -> anyhow::Result<()>;
-    fn apply_hide(&self, mode: TaskbarMode) -> anyhow::Result<()>;
+    /// Hides in `mode`; `was_autohide` is what this process's restores will put back.
+    fn apply_hide(&self, mode: TaskbarMode, was_autohide: bool) -> anyhow::Result<()>;
     fn set_autostart(&self, enabled: bool) -> anyhow::Result<()>;
 }
 
@@ -89,22 +91,31 @@ fn switch_taskbar(cfg: &mut Config, new: TaskbarMode, fx: &dyn Effects, dir: &Pa
         // Without saved state, restoring would put back nothing known; use the present state.
         let saved = old_saved.clone().unwrap_or_else(|| fx.current_state());
         if let Err(e) = fx.restore(&saved) {
-            // Every restore step ran; only the StuckRects3 check failed. Go on, the new hide
-            // starts from what is on screen now.
+            // Every step ran, but the result check or the StuckRects3 fix failed: the live
+            // auto-hide may still be ours. Go on; the new hide keeps the saved `was_autohide`.
             tracing::error!("settings: taskbar restore before the mode switch: {e:#}");
         }
     }
-    // Persist what the taskbar looks like now (the user's own state) before hiding anything.
-    cfg.saved_taskbar = Some(fx.current_state());
+    // Persist the state before hiding anything: the saved `was_autohide` while we had the
+    // taskbar hidden (the live one may be ours), else the live one (the user's own).
+    let hidden_with = old_saved.as_ref().filter(|_| was_hidden);
+    let source = taskbar::was_autohide_source(taskbar::Before::ModeSwitch { hidden_with });
+    let mut state = fx.current_state();
+    // A mode switch is either Known or Live (only startup ever says "don't hide").
+    if let taskbar::WasAutohide::Known(saved) = source {
+        state.was_autohide = saved;
+    }
+    let was_autohide = state.was_autohide;
+    cfg.saved_taskbar = Some(state);
     if let Err(e) = cfg.save(dir) {
         cfg.saved_taskbar = old_saved;
-        reapply(cfg, old, was_hidden, fx, dir);
+        reapply(cfg, old, was_hidden, was_autohide, fx, dir);
         return Err(e.context("saving the taskbar state"));
     }
-    match fx.apply_hide(new) {
+    match fx.apply_hide(new, was_autohide) {
         Ok(()) => Ok(()),
         Err(e) => {
-            reapply(cfg, old, was_hidden, fx, dir);
+            reapply(cfg, old, was_hidden, was_autohide, fx, dir);
             Err(e.context(format!("hiding the taskbar ({new:?})")))
         }
     }
@@ -113,9 +124,9 @@ fn switch_taskbar(cfg: &mut Config, new: TaskbarMode, fx: &dyn Effects, dir: &Pa
 /// After a failed switch: hide in the old mode again, but only if the taskbar was hidden when
 /// the switch began. If it wasn't, or re-applying fails, record that nothing is hidden so a
 /// later start or the watchdog never "restores" a state that was never changed.
-fn reapply(cfg: &mut Config, old: TaskbarMode, was_hidden: bool, fx: &dyn Effects, dir: &Path) {
+fn reapply(cfg: &mut Config, old: TaskbarMode, was_hidden: bool, was_autohide: bool, fx: &dyn Effects, dir: &Path) {
     if was_hidden {
-        match fx.apply_hide(old) {
+        match fx.apply_hide(old, was_autohide) {
             Ok(()) => return,
             Err(e) => tracing::error!("settings: re-applying {old:?} failed: {e:#}"),
         }
@@ -174,8 +185,8 @@ impl Effects for RealEffects<'_> {
     fn restore(&self, saved: &SavedTaskbar) -> anyhow::Result<()> {
         taskbar::restore(saved)
     }
-    fn apply_hide(&self, mode: TaskbarMode) -> anyhow::Result<()> {
-        taskbar::apply_hide(mode)
+    fn apply_hide(&self, mode: TaskbarMode, was_autohide: bool) -> anyhow::Result<()> {
+        taskbar::apply_hide(mode, was_autohide)
     }
     fn set_autostart(&self, enabled: bool) -> anyhow::Result<()> {
         let manager = self.0.autolaunch();
@@ -305,6 +316,11 @@ mod tests {
         fail_hide: RefCell<Vec<TaskbarMode>>,
         fail_autostart: bool,
         quit: bool,
+        fail_restore: bool,
+        /// The auto-hide `current_state` reads live.
+        live_autohide: bool,
+        /// The `was_autohide` each `apply_hide` was given.
+        hidden_with: RefCell<Vec<bool>>,
     }
     impl Fake {
         fn hidden() -> Fake {
@@ -325,15 +341,19 @@ mod tests {
         }
         fn current_state(&self) -> SavedTaskbar {
             self.calls.borrow_mut().push("state".into());
-            SavedTaskbar { was_autohide: false, hidden_by_us: true, clean_shutdown: false, pid: 7 }
+            SavedTaskbar { was_autohide: self.live_autohide, hidden_by_us: true, clean_shutdown: false, pid: 7 }
         }
         fn restore(&self, _: &SavedTaskbar) -> anyhow::Result<()> {
             self.calls.borrow_mut().push("restore".into());
             *self.hidden.borrow_mut() = false;
+            if self.fail_restore {
+                anyhow::bail!("taskbar not restored: auto-hide state wrong");
+            }
             Ok(())
         }
-        fn apply_hide(&self, mode: TaskbarMode) -> anyhow::Result<()> {
+        fn apply_hide(&self, mode: TaskbarMode, was_autohide: bool) -> anyhow::Result<()> {
             self.calls.borrow_mut().push(format!("hide {mode:?}"));
+            self.hidden_with.borrow_mut().push(was_autohide);
             if self.fail_hide.borrow().contains(&mode) {
                 anyhow::bail!("cannot hide {mode:?}");
             }
@@ -395,6 +415,45 @@ mod tests {
         let on_disk = Config::load(d.path());
         assert_eq!(on_disk.taskbar_mode, TaskbarMode::AutoHide);
         assert_eq!(on_disk.saved_taskbar.unwrap().pid, 7);
+    }
+
+    // Final review C1.
+    #[test]
+    fn mode_switch_saves_and_hides_with_the_saved_was_autohide_even_if_restore_fails() {
+        let d = tempdir().unwrap();
+        // The restore failed, so the live state still shows our auto-hide.
+        let fx = Fake { fail_restore: true, live_autohide: true, ..Fake::hidden() };
+        let mut c = cfg_hidden();
+        c.saved_taskbar.as_mut().unwrap().was_autohide = false;
+        let patch = SettingsPatch { taskbar_mode: Some(TaskbarMode::AutoHide), ..Default::default() };
+        apply_patch(&mut c, &patch, &fx, d.path()).unwrap();
+        assert!(!c.saved_taskbar.as_ref().unwrap().was_autohide, "our auto-hide must not become the user's");
+        assert!(!Config::load(d.path()).saved_taskbar.unwrap().was_autohide);
+        assert_eq!(*fx.hidden_with.borrow(), vec![false], "apply_hide restores what was saved, not the live state");
+    }
+
+    #[test]
+    fn mode_switch_while_not_hidden_saves_the_live_state() {
+        let d = tempdir().unwrap();
+        let fx = Fake { live_autohide: true, ..Fake::default() };
+        let mut c = cfg_hidden();
+        c.saved_taskbar.as_mut().unwrap().was_autohide = false;
+        let patch = SettingsPatch { taskbar_mode: Some(TaskbarMode::AutoHide), ..Default::default() };
+        apply_patch(&mut c, &patch, &fx, d.path()).unwrap();
+        // Nothing of ours is on screen, so the live state is the user's own (they may have changed it).
+        assert!(c.saved_taskbar.as_ref().unwrap().was_autohide);
+        assert_eq!(*fx.hidden_with.borrow(), vec![true]);
+    }
+
+    #[test]
+    fn failed_switch_reapplies_the_old_mode_with_the_same_was_autohide() {
+        let d = tempdir().unwrap();
+        let fx = Fake { live_autohide: false, ..Fake::hidden() };
+        fx.fail_hide.borrow_mut().push(TaskbarMode::AutoHide);
+        let mut c = cfg_hidden();
+        let patch = SettingsPatch { taskbar_mode: Some(TaskbarMode::AutoHide), ..Default::default() };
+        assert!(apply_patch(&mut c, &patch, &fx, d.path()).is_err());
+        assert_eq!(*fx.hidden_with.borrow(), vec![true, true]);
     }
 
     #[test]
