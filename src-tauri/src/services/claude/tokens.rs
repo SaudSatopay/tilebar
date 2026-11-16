@@ -12,9 +12,17 @@ const DAY_MS: i64 = 24 * HOUR_MS;
 /// Buckets older than this are dropped.
 const KEEP_MS: i64 = 8 * DAY_MS;
 
-/// `(model, timestamp unix ms, tokens)` for a transcript line carrying `message.model` and
-/// `message.usage`; tokens are input + output + cache creation + cache read.
-pub fn line_tokens(line: &str) -> Option<(String, i64, u64)> {
+/// One transcript line's usage.
+struct LineUsage {
+    model: String,
+    ts: i64,
+    tokens: u64,
+    /// `(message.id, requestId)`. Claude Code writes one line per content block of a message,
+    /// each repeating the message's usage, so this identifies the message to count it once.
+    key: Option<(String, String)>,
+}
+
+fn parse_line(line: &str) -> Option<LineUsage> {
     // Most transcript lines (user turns, tool results) carry no usage; skip parsing them.
     if !line.contains("\"usage\"") {
         return None;
@@ -32,7 +40,16 @@ pub fn line_tokens(line: &str) -> Option<(String, i64, u64)> {
         .map(|k| usage.get(*k).and_then(|n| n.as_u64()).unwrap_or(0))
         .sum();
     let ts = chrono::DateTime::parse_from_rfc3339(v.get("timestamp")?.as_str()?).ok()?.timestamp_millis();
-    Some((model.to_string(), ts, tokens))
+    let key = message.get("id").and_then(|i| i.as_str()).map(|id| {
+        (id.to_string(), v.get("requestId").and_then(|r| r.as_str()).unwrap_or("").to_string())
+    });
+    Some(LineUsage { model: model.to_string(), ts, tokens, key })
+}
+
+/// `(model, timestamp unix ms, tokens)` for a transcript line carrying `message.model` and
+/// `message.usage`; tokens are input + output + cache creation + cache read.
+pub fn line_tokens(line: &str) -> Option<(String, i64, u64)> {
+    parse_line(line).map(|l| (l.model, l.ts, l.tokens))
 }
 
 /// `claude-opus-5-5` → `Opus 5.5`, `claude-sonnet-4-5-20250929` → `Sonnet 4.5`; anything that
@@ -79,6 +96,8 @@ pub struct TokenScanner {
     offsets: HashMap<PathBuf, u64>,
     /// `(model, hour start unix ms)` → tokens.
     buckets: HashMap<(String, i64), u64>,
+    /// `(message id, request id)` → timestamp of every message already counted.
+    seen: HashMap<(String, String), i64>,
 }
 
 impl TokenScanner {
@@ -131,10 +150,8 @@ impl TokenScanner {
                         break;
                     }
                     pos += n as u64;
-                    if let Some((model, ts, tokens)) = line_tokens(&String::from_utf8_lossy(&buf)) {
-                        if ts >= now_ms - KEEP_MS {
-                            *self.buckets.entry((model, ts.div_euclid(HOUR_MS) * HOUR_MS)).or_default() += tokens;
-                        }
+                    if let Some(l) = parse_line(&String::from_utf8_lossy(&buf)) {
+                        self.add(l, now_ms);
                     }
                 }
             }
@@ -142,9 +159,24 @@ impl TokenScanner {
         pos
     }
 
-    /// Drops buckets older than 8 days.
+    /// Counts a line unless its message was already counted (first seen wins).
+    fn add(&mut self, l: LineUsage, now_ms: i64) {
+        if l.ts < now_ms - KEEP_MS {
+            return;
+        }
+        if let Some(key) = l.key {
+            if self.seen.contains_key(&key) {
+                return;
+            }
+            self.seen.insert(key, l.ts);
+        }
+        *self.buckets.entry((l.model, l.ts.div_euclid(HOUR_MS) * HOUR_MS)).or_default() += l.tokens;
+    }
+
+    /// Drops buckets and seen-message records older than 8 days.
     pub fn prune(&mut self, now_ms: i64) {
         self.buckets.retain(|(_, hour), _| *hour >= now_ms - KEEP_MS);
+        self.seen.retain(|_, ts| *ts >= now_ms - KEEP_MS);
     }
 
     /// The model with the most tokens in hours at or after the window start (model id, tokens).
@@ -308,6 +340,70 @@ mod tests {
         assert_eq!(total(&s), 1);
     }
 
+
+    fn line_with_id(id: &str, ts: i64, tokens: u64) -> String {
+        format!(
+            r#"{{"type":"assistant","requestId":"req_1","timestamp":"{}","message":{{"id":"{id}","model":"m","usage":{{"output_tokens":{tokens}}}}}}}"#,
+            iso(ts)
+        )
+    }
+
+    #[test]
+    fn lines_sharing_a_message_id_count_once() {
+        let dir = tempfile::tempdir().unwrap();
+        append(
+            &dir.path().join("a.jsonl"),
+            &[line_with_id("msg_1", NOW, 10), line_with_id("msg_1", NOW, 10), line_with_id("msg_1", NOW, 10), line_with_id("msg_2", NOW, 5)],
+        );
+        let mut s = TokenScanner::new();
+        s.scan_at(dir.path(), NOW - DAY_MS, NOW);
+        assert_eq!(total(&s), 15);
+    }
+
+    #[test]
+    fn same_message_id_across_files_counts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        append(&dir.path().join("a.jsonl"), &[line_with_id("msg_1", NOW, 10)]);
+        append(&dir.path().join("b.jsonl"), &[line_with_id("msg_1", NOW, 10)]);
+        let mut s = TokenScanner::new();
+        s.scan_at(dir.path(), NOW - DAY_MS, NOW);
+        assert_eq!(total(&s), 10);
+    }
+
+    #[test]
+    fn rescan_of_a_truncated_file_does_not_double_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.jsonl");
+        append(&f, &[line_with_id("msg_1", NOW, 10), line_with_id("msg_2", NOW, 5)]);
+        let mut s = TokenScanner::new();
+        s.scan_at(dir.path(), NOW - DAY_MS, NOW);
+        assert_eq!(total(&s), 15);
+        // Replaced by a shorter file holding one of the same messages plus a new one.
+        std::fs::write(&f, format!("{}\n", line_with_id("msg_1", NOW, 10))).unwrap();
+        s.scan_at(dir.path(), NOW - DAY_MS, NOW);
+        assert_eq!(total(&s), 15);
+        append(&f, &[line_with_id("msg_3", NOW, 1)]);
+        s.scan_at(dir.path(), NOW - DAY_MS, NOW);
+        assert_eq!(total(&s), 16);
+    }
+
+    #[test]
+    fn seen_ids_are_pruned_with_the_buckets() {
+        let mut s = TokenScanner::new();
+        s.seen.insert(("old".into(), String::new()), NOW - 9 * DAY_MS);
+        s.seen.insert(("new".into(), String::new()), NOW - DAY_MS);
+        s.prune(NOW);
+        assert_eq!(s.seen.len(), 1);
+    }
+
+    #[test]
+    fn lines_without_an_id_are_never_deduped() {
+        let dir = tempfile::tempdir().unwrap();
+        append(&dir.path().join("a.jsonl"), &[line("m", NOW, [1, 0, 0, 0]), line("m", NOW, [1, 0, 0, 0])]);
+        let mut s = TokenScanner::new();
+        s.scan_at(dir.path(), NOW - DAY_MS, NOW);
+        assert_eq!(total(&s), 2);
+    }
     #[test]
     fn prune_drops_old_buckets() {
         let mut s = TokenScanner::new();
