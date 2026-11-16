@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, test } from 'vitest';
 import { freezeMinute } from '../../lib/ticker';
 import { claudeUsage, MOCK_NOW } from '../../test/fixtures';
 import { Tile } from './Tile';
+import type { ClaudeUsage } from './types';
 
 beforeEach(() => freezeMinute(MOCK_NOW));
 afterEach(() => freezeMinute(null));
@@ -21,4 +22,32 @@ test('neutral placeholder before data arrives', () => {
   expect(container.querySelector('[data-state="placeholder"]')).not.toBeNull();
   expect(screen.getByText('Session')).toBeInTheDocument();
   expect(screen.queryByText('34%')).toBeNull();
+});
+
+const withStatus = (status: ClaudeUsage['status']): ClaudeUsage => ({ ...claudeUsage, status });
+
+test('signed out shows the sign-in hint instead of numbers', () => {
+  render(<Tile data={withStatus('signed_out')} />);
+  expect(screen.getByText('Sign in to Claude Code')).toBeInTheDocument();
+  expect(screen.queryByRole('progressbar')).toBeNull();
+  expect(screen.queryByText('34%')).toBeNull();
+});
+
+test('expired shows the refresh hint instead of numbers', () => {
+  render(<Tile data={withStatus('expired')} />);
+  expect(screen.getByText('Open Claude Code to refresh')).toBeInTheDocument();
+  expect(screen.queryByRole('progressbar')).toBeNull();
+});
+
+test('error keeps the last values, dimmed, with a warning dot', () => {
+  const { container } = render(<Tile data={withStatus('error')} />);
+  expect(screen.getByText('34%')).toBeInTheDocument();
+  expect(screen.getByText('Opus 5.5')).toBeInTheDocument();
+  expect(screen.getByRole('img', { name: "Couldn't refresh usage" })).toBeInTheDocument();
+  expect(container.querySelector('[data-state="error"]')).not.toBeNull();
+});
+
+test('ok shows no warning dot', () => {
+  render(<Tile data={claudeUsage} />);
+  expect(screen.queryByRole('img')).toBeNull();
 });

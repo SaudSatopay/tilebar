@@ -88,17 +88,20 @@ pub fn run() {
     // One flag for services and the fullscreen watcher: managed for the shell, cloned into ServiceCtx.
     let paused = Arc::new(AtomicBool::new(false));
 
+    let claude = Arc::new(services::claude::ClaudeService::default());
     tauri::Builder::default()
         // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_opener::init())
         .manage(snapshots.clone())
         .manage(services::Paused(paused.clone()))
+        .manage(claude.clone())
         .manage(Mutex::new(cfg.clone()))
         .invoke_handler(tauri::generate_handler![
             emit::snapshot,
             shell::set_dock_content_width,
-            shell::quit_and_restore
+            shell::quit_and_restore,
+            services::claude::refresh_claude
         ])
         .setup(move |app| {
             shell::setup(app)?;
@@ -108,7 +111,7 @@ pub fn run() {
                 paused: paused.clone(),
             };
             // Widget services are registered by later tasks.
-            let all: Vec<Arc<dyn services::Service>> = Vec::new();
+            let all: Vec<Arc<dyn services::Service>> = vec![claude.clone()];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })

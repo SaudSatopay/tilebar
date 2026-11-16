@@ -15,9 +15,15 @@ export function quitAndRestore(): Promise<void> {
   return invoke<void>('quit_and_restore');
 }
 
+/** Polls Claude plan usage now, even when idle (the Claude popover's Refresh button). */
+export function refreshClaude(): Promise<void> {
+  return invoke<void>('refresh_claude');
+}
+
 /** Typed command wrappers; later tasks add entries here. */
 export const cmd = {
   snapshot,
   setDockContentWidth,
   quitAndRestore,
+  refreshClaude,
 };

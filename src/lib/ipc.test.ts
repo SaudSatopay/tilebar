@@ -23,3 +23,13 @@ test('quitAndRestore invokes quit_and_restore with no args', async () => {
   await cmd.quitAndRestore();
   expect(calls).toEqual([['quit_and_restore', {}]]);
 });
+
+test('refreshClaude invokes refresh_claude with no args', async () => {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return null;
+  });
+  await cmd.refreshClaude();
+  expect(calls).toEqual([['refresh_claude', {}]]);
+});

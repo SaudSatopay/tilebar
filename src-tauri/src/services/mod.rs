@@ -1,3 +1,4 @@
+pub mod claude;
 use crate::emit::SnapshotStore;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
