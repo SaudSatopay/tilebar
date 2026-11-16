@@ -52,6 +52,7 @@ pub(super) const WM_REPOSITION: u32 = WM_APP + 2;
 /// Private: run a boxed closure (`lParam`) on this thread (see [`run_on_msg_thread`]).
 const WM_RUN: u32 = WM_APP + 3;
 
+/// What `run_on_msg_thread` boxes again so a thin pointer fits in `lParam`.
 type Job = Box<dyn FnOnce() + Send>;
 
 static SUBSCRIBERS: Mutex<Vec<Sender<ShellMsg>>> = Mutex::new(Vec::new());
@@ -97,7 +98,7 @@ pub fn msg_hwnd() -> isize {
 
 /// Runs `f` on the message thread (which owns the WinEvent hooks). Returns at once; `f` runs
 /// after the messages already queued. If the thread isn't running, `f` is dropped unrun.
-pub fn run_on_msg_thread(f: Job) {
+pub fn run_on_msg_thread(f: Box<dyn FnOnce() + Send>) {
     let raw = Box::into_raw(Box::new(f));
     if !post(WM_RUN, raw as isize) {
         // SAFETY: the message was not queued, so ownership never left this function.
