@@ -4,7 +4,6 @@
   "description": "Capability for the dock, popover and settings windows",
   "windows": ["dock", "popover", "settings"],
   "permissions": [
-    "core:default",
-    "opener:default"
+    "core:default"
   ]
 }
