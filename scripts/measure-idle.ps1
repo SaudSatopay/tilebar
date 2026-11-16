@@ -6,7 +6,8 @@
   Finds every tilebar.exe (the app and its watchdog) plus all descendant msedgewebview2.exe
   processes (Win32_Process ParentProcessId tree), samples every 5 s for -Minutes, and prints
   avg CPU % (normalized by logical cores), max total private working set (MB) and a
-  per-process breakdown. Exits 1 if CPU >= 0.5 or memory >= 200, 2 if the app is not running.
+  per-process breakdown. Exits 0 within budget, 1 if CPU >= 0.5 or memory >= 200, 2 if the app
+  is not running (at the start, or at any sample: a run whose app died is no measurement).
   Do not touch the PC while it runs, and keep media paused.
 #>
 param([double]$Minutes = 5, [int]$IntervalSec = 5)
@@ -33,19 +34,22 @@ function Get-AppPids {
 }
 
 function Get-Snapshot([uint32[]]$ids) {
+  # Total CPU time and start time per process. A WebView2 helper can exit between Get-Process
+  # and these reads (or deny access); it is then left out of this sample.
   $snap = @{}
   foreach ($id in $ids) {
     $p = Get-Process -Id $id -ErrorAction SilentlyContinue
-    if ($p) {
-      # PrivateMemorySize64 is private bytes; the working-set private part comes from the perf counter below.
+    if (-not $p) { continue }
+    try {
       $snap[$id] = [pscustomobject]@{ Name = $p.ProcessName; Cpu = $p.TotalProcessorTime.TotalSeconds; Start = $p.StartTime }
-    }
+    } catch { continue }
   }
   return $snap
 }
 
 function Get-PrivateWsMb([uint32[]]$ids) {
-  # Win32_PerfRawData's WorkingSetPrivate is the private working set (what Task Manager shows as Memory).
+  # Win32_PerfFormattedData_PerfProc_Process's WorkingSetPrivate is the private working set
+  # (what Task Manager shows as Memory).
   $res = @{}
   foreach ($row in Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $ids -contains [uint32]$_.IDProcess }) {
     $res[[uint32]$row.IDProcess] = [double]$row.WorkingSetPrivate / 1MB
@@ -53,8 +57,15 @@ function Get-PrivateWsMb([uint32[]]$ids) {
   return $res
 }
 
+function Exit-NotRunning([string]$why) {
+  # Not Write-Error: under $ErrorActionPreference = 'Stop' it is terminating and exits 1, the
+  # over-budget code.
+  [Console]::Error.WriteLine($why)
+  exit 2
+}
+
 $ids = Get-AppPids
-if ($ids.Count -eq 0) { Write-Error 'tilebar.exe is not running'; exit 2 }
+if ($ids.Count -eq 0) { Exit-NotRunning 'tilebar.exe is not running' }
 Write-Host ("Tracking {0} processes on {1} logical cores for {2} min (every {3}s)" -f $ids.Count, $cores, $Minutes, $IntervalSec)
 
 $samples = [int][math]::Ceiling($Minutes * 60 / $IntervalSec)
@@ -69,7 +80,11 @@ $totalCpuPct = New-Object System.Collections.Generic.List[double]
 for ($i = 0; $i -lt $samples; $i++) {
   Start-Sleep -Seconds $IntervalSec
   $ids = Get-AppPids   # WebView2 children can come and go
-  $now = Get-Snapshot $ids
+  $now = if ($ids.Count -gt 0) { Get-Snapshot $ids } else { @{} }
+  if ($now.Count -eq 0) {
+    # Later samples would count 0% / 0 MB and pull the average down: a dead app could pass.
+    Exit-NotRunning ("WARNING: tilebar.exe is no longer running (sample {0}/{1}); no result" -f ($i + 1), $samples)
+  }
   $t = Get-Date
   $dt = ($t - $prevT).TotalSeconds
   $sum = 0.0
@@ -77,7 +92,12 @@ for ($i = 0; $i -lt $samples; $i++) {
     $names[$id] = $now[$id].Name
     if ($prev.ContainsKey($id) -and $prev[$id].Start -eq $now[$id].Start) {
       $pct = ($now[$id].Cpu - $prev[$id].Cpu) / $dt / $cores * 100
-    } else { $pct = 0.0 }
+    } else {
+      # New since the last sample (or its last read failed): all of its CPU time if it started
+      # within this interval, else its lifetime average.
+      $life = ($t - $now[$id].Start).TotalSeconds
+      $pct = $now[$id].Cpu / [math]::Max($dt, $life) / $cores * 100
+    }
     if (-not $cpuPct.ContainsKey($id)) { $cpuPct[$id] = New-Object System.Collections.Generic.List[double] }
     $cpuPct[$id].Add($pct); $sum += $pct
   }
