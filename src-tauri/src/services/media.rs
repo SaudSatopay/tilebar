@@ -1,7 +1,8 @@
 //! Now Playing: the current session of Windows' global media transport controls (spec §5.5),
 //! which every app that reports to the media flyout publishes (Spotify, browsers, players).
 //!
-//! A `media` thread owns the session manager. WinRT raises `CurrentSessionChanged` and the
+//! A `media` thread owns the session manager, which it requests until it comes (backing off to
+//! every 10 min, and at once on resume from sleep: it can be slow at logon). WinRT raises `CurrentSessionChanged` and the
 //! current session's `MediaPropertiesChanged` / `PlaybackInfoChanged` on pool threads; the
 //! handlers only queue a message, and the thread coalesces a burst into one re-read and one
 //! (change-only) emit. Cover art is transcoded to PNG once per distinct thumbnail and served from
@@ -13,9 +14,9 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -37,6 +38,7 @@ use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 use super::{Service, ServiceCtx};
 use crate::dockimg;
 use crate::emit::ChangeEmitter;
+use crate::shell::msgwindow::{self, ShellMsg};
 
 const EVENT: &str = "widget:now-playing";
 /// Longest side of a cached art PNG: the popover's art at 200% scaling, with room to spare.
@@ -49,6 +51,8 @@ const ART_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest wait for the session manager, which can be slow to come up at logon.
 const MANAGER_TIMEOUT: Duration = Duration::from_secs(10);
+/// `PBT_APMRESUMEAUTOMATIC`.
+const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
 /// Payload of `widget:now-playing`.
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq, TS)]
@@ -152,7 +156,116 @@ enum Msg {
     Playback,
     /// The art worker's result for art request `.0`: the art URL, or none if the fetch failed.
     Art(u64, Option<String>),
+    /// Resumed from sleep (only forwarded while the session manager is still being retried).
+    Resume,
     Stop,
+}
+
+/// The wait before the next session-manager request after `failures` failed ones in a row:
+/// 10 s, 30 s, 2 min, then every 10 min. Never tighter: each request already waits up to
+/// [`MANAGER_TIMEOUT`].
+fn manager_retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(match failures {
+        0 | 1 => 10,
+        2 => 30,
+        3 => 120,
+        _ => 600,
+    })
+}
+
+/// How a wait between session-manager requests ended.
+#[derive(Debug, PartialEq, Eq)]
+enum RetryWake {
+    /// Its timer ran out: next request, on schedule.
+    Retry,
+    /// Resumed from sleep: request at once and start the backoff over.
+    RetryNow,
+    /// Something that doesn't end the wait.
+    KeepWaiting,
+    /// The service stopped.
+    Stop,
+}
+
+fn retry_wake(r: Result<Msg, RecvTimeoutError>) -> RetryWake {
+    match r {
+        Err(RecvTimeoutError::Timeout) => RetryWake::Retry,
+        Ok(Msg::Resume) => RetryWake::RetryNow,
+        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => RetryWake::Stop,
+        Ok(_) => RetryWake::KeepWaiting,
+    }
+}
+
+/// Forwards resume-from-sleep to the media thread as [`Msg::Resume`] while it lives. Started
+/// only after a failed manager request; dropping it stops the forwarding, and the forwarder
+/// thread ends (unsubscribing) at the next shell message.
+struct ResumeWatch(Arc<AtomicBool>);
+
+impl ResumeWatch {
+    fn start(tx: Sender<Msg>) -> Option<ResumeWatch> {
+        let active = Arc::new(AtomicBool::new(true));
+        let alive = active.clone();
+        let shell = msgwindow::subscribe();
+        let spawned = std::thread::Builder::new().name("media-resume".into()).spawn(move || {
+            while let Ok(msg) = shell.recv() {
+                if !alive.load(Ordering::Acquire) {
+                    return;
+                }
+                if matches!(msg, ShellMsg::Power(PBT_APMRESUMEAUTOMATIC)) && tx.send(Msg::Resume).is_err() {
+                    return;
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => Some(ResumeWatch(active)),
+            Err(e) => {
+                tracing::warn!("media: no resume watch, retries stay on their timer: {e}");
+                None
+            }
+        }
+    }
+}
+
+impl Drop for ResumeWatch {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Requests the session manager until it comes, or `None` if the service stops first. After a
+/// failure it waits per [`manager_retry_delay`], or less if the PC resumes from sleep. The
+/// first try (the usual case) needs no thread or timer, and none is left once it is obtained.
+fn obtain_manager(tx: &Sender<Msg>, rx: &Receiver<Msg>) -> Option<Manager> {
+    let mut failures = 0u32;
+    let mut resume_watch: Option<ResumeWatch> = None;
+    loop {
+        let err = match Manager::RequestAsync().map_err(anyhow::Error::from).and_then(|op| wait(&op, MANAGER_TIMEOUT)) {
+            Ok(m) => {
+                if failures > 0 {
+                    tracing::info!("media: session manager available after {failures} failed request(s)");
+                }
+                return Some(m);
+            }
+            Err(e) => e,
+        };
+        failures += 1;
+        let delay = manager_retry_delay(failures);
+        tracing::warn!("media: session manager unavailable ({err:#}); retrying in {delay:?} or on resume");
+        if resume_watch.is_none() {
+            resume_watch = ResumeWatch::start(tx.clone());
+        }
+        let deadline = Instant::now() + delay;
+        loop {
+            match retry_wake(rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))) {
+                RetryWake::Retry => break,
+                RetryWake::RetryNow => {
+                    failures = 0;
+                    break;
+                }
+                RetryWake::KeepWaiting => {}
+                RetryWake::Stop => return None,
+            }
+        }
+    }
 }
 
 /// What a burst of messages asks the media thread to do.
@@ -173,6 +286,8 @@ impl Dirty {
             Msg::Properties => self.properties = true,
             Msg::Playback => self.playback = true,
             Msg::Art(generation, art) => self.art = Some((generation, art)),
+            // Only meaningful while the manager is retried; a late one is harmless.
+            Msg::Resume => {}
             Msg::Stop => return false,
         }
         true
@@ -490,13 +605,7 @@ impl Service for MediaService {
 fn run(ctx: ServiceCtx, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let emitter = ChangeEmitter::<MediaState>::new(ctx.app, EVENT, ctx.snapshots);
     emitter.emit(MediaState::default());
-    let manager = match Manager::RequestAsync().map_err(anyhow::Error::from).and_then(|op| wait(&op, MANAGER_TIMEOUT)) {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::error!("media: session manager unavailable: {e:#}");
-            return;
-        }
-    };
+    let Some(manager) = obtain_manager(&tx, &rx) else { return };
     let session_changed = manager.CurrentSessionChanged(&notify(&tx, Msg::Session));
     if let Err(e) = &session_changed {
         tracing::warn!("media: CurrentSessionChanged not registered: {e}");
@@ -564,6 +673,35 @@ mod tests {
     #[test]
     fn not_playing_while_the_service_is_not_running() {
         assert!(!is_playing());
+    }
+
+    // Final review I2: the session manager is retried, never in a tight loop.
+    #[test]
+    fn manager_retries_back_off_to_every_ten_minutes() {
+        let s = |n: u64| Duration::from_secs(n);
+        let waits: Vec<Duration> = (1..=6).map(manager_retry_delay).collect();
+        assert_eq!(waits, vec![s(10), s(30), s(120), s(600), s(600), s(600)]);
+        assert_eq!(manager_retry_delay(u32::MAX), s(600));
+    }
+
+    #[test]
+    fn a_retry_wait_ends_on_its_timer_a_resume_or_stop() {
+        use RecvTimeoutError::{Disconnected, Timeout};
+        assert_eq!(retry_wake(Err(Timeout)), RetryWake::Retry);
+        // Resume from sleep: retry at once, with the backoff started over.
+        assert_eq!(retry_wake(Ok(Msg::Resume)), RetryWake::RetryNow);
+        assert_eq!(retry_wake(Ok(Msg::Stop)), RetryWake::Stop);
+        assert_eq!(retry_wake(Err(Disconnected)), RetryWake::Stop);
+        // Nothing else is sent before the manager exists; a stray message just keeps waiting.
+        assert_eq!(retry_wake(Ok(Msg::Session)), RetryWake::KeepWaiting);
+        assert_eq!(retry_wake(Ok(Msg::Art(1, None))), RetryWake::KeepWaiting);
+    }
+
+    #[test]
+    fn a_stray_resume_after_the_manager_came_changes_nothing() {
+        let mut d = Dirty::default();
+        assert!(d.mark(Msg::Resume));
+        assert_eq!(d, Dirty::default());
     }
 
     #[test]
