@@ -58,6 +58,11 @@ export function searchCity(q: string): Promise<City[]> {
   return invoke<City[]>('search_city', { q });
 }
 
+/** `config.layout`: the ordered widget ids the dock renders (Rust starts services from it too). */
+export function getLayout(): Promise<string[]> {
+  return invoke<string[]>('get_layout');
+}
+
 /** Current settings, for the Settings window. */
 export function getSettings(): Promise<SettingsView> {
   return invoke<SettingsView>('get_settings');
@@ -139,6 +144,7 @@ export const cmd = {
   mediaCommand,
   refreshClaude,
   searchCity,
+  getLayout,
   getSettings,
   updateSettings,
   openSettingsWindow,

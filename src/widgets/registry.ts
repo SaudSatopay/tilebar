@@ -24,7 +24,10 @@ const all = [
 
 export const registry: Record<string, WidgetDef> = Object.fromEntries(all.map((w) => [w.id, w]));
 
-/** Mirrors Rust `Config::default_layout()`; used until the dock reads the layout from config. */
+/**
+ * Mirrors Rust `Config::default_layout()`. The dock renders `config.layout` from Rust
+ * (`get_layout`); this is only its fallback when that can't be read, and the mock-mode layout.
+ */
 export const DEFAULT_LAYOUT: readonly string[] = [
   'battery',
   'now-playing',

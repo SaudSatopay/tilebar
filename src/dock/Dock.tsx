@@ -24,15 +24,42 @@ function dockMaxWidth(): number | undefined {
 }
 
 interface DockProps {
-  /** Ordered widget ids; unknown ids are skipped. */
+  /**
+   * Ordered widget ids; unknown ids are skipped. Omitted: `config.layout` from Rust (the list it
+   * starts services from), or the default layout if that can't be read (or in mock mode).
+   */
   layout?: readonly string[];
   /** Dev-only mock payloads keyed by widget id; replaces IPC for every tile. */
   mockData?: Record<string, unknown>;
 }
 
-export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
+/** `fixed` if given, else `config.layout` from Rust; the default layout if that fails. `null` until known. */
+function useLayout(fixed: readonly string[] | undefined): readonly string[] | null {
+  const [loaded, setLoaded] = useState<readonly string[] | null>(null);
+  const skip = fixed !== undefined;
+  useEffect(() => {
+    if (skip) return;
+    let active = true;
+    cmd.getLayout().then(
+      (ids) => {
+        if (active) setLoaded(Array.isArray(ids) ? ids : DEFAULT_LAYOUT);
+      },
+      (err) => {
+        console.warn('get_layout failed; showing the default layout', err);
+        if (active) setLoaded(DEFAULT_LAYOUT);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [skip]);
+  return fixed ?? loaded;
+}
+
+export function Dock({ layout: fixed, mockData }: DockProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [maxWidth, setMaxWidth] = useState(dockMaxWidth);
+  const layout = useLayout(fixed ?? (mockData ? DEFAULT_LAYOUT : undefined));
 
   // DPI changes resize the window; Chromium also fires `change` on the screen itself.
   useEffect(() => {
@@ -52,6 +79,8 @@ export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
     if (!el) return;
     let last = 0;
     const ro = new ResizeObserver((entries) => {
+      // Still waiting for the layout: don't shrink the window to the empty dock first.
+      if (el.childElementCount === 0) return;
       const box = entries[entries.length - 1]?.borderBoxSize?.[0];
       const width = Math.ceil(box ? box.inlineSize : el.getBoundingClientRect().width);
       if (width <= 0 || width === last) return;
@@ -62,7 +91,7 @@ export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
     return () => ro.disconnect();
   }, []);
 
-  const defs = layout.map((id) => registry[id]).filter((d): d is WidgetDef => d !== undefined);
+  const defs = (layout ?? []).map((id) => registry[id]).filter((d): d is WidgetDef => d !== undefined);
 
   return (
     <div

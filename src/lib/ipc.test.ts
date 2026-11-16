@@ -49,6 +49,16 @@ test('mediaCommand invokes media_command with the command', async () => {
   expect(await recorded(() => cmd.mediaCommand('play_pause'))).toEqual([['media_command', { cmd: 'play_pause' }]]);
 });
 
+test('getLayout invokes get_layout and returns the ordered widget ids', async () => {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return ['apps', 'battery'];
+  });
+  expect(await cmd.getLayout()).toEqual(['apps', 'battery']);
+  expect(calls).toEqual([['get_layout', {}]]);
+});
+
 test('refreshClaude invokes refresh_claude with no args', async () => {
   const calls: Array<[string, unknown]> = [];
   mockIPC((name, args) => {

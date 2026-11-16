@@ -54,9 +54,9 @@ test('skips an unknown id', () => {
   expect(order(container)).toEqual(['battery', 'apps']);
 });
 
-test('the default layout is the nine v1 widgets, in the spec order', () => {
+test('the default layout is the nine v1 widgets, in the spec order', async () => {
   const { container } = render(<Dock />);
-  expect(order(container)).toEqual([...DEFAULT_LAYOUT]);
+  await waitFor(() => expect(order(container)).toEqual([...DEFAULT_LAYOUT]));
   expect(DEFAULT_LAYOUT).toEqual([
     'battery',
     'now-playing',
@@ -68,6 +68,33 @@ test('the default layout is the nine v1 widgets, in the spec order', () => {
     'claude-usage',
     'clock-weather',
   ]);
+});
+
+// Final review S3: the dock renders config.layout, the list Rust starts services from.
+test('without a layout prop it renders the layout Rust reports', async () => {
+  mockIPC((cmd, args) => {
+    calls.push([cmd, args]);
+    return cmd === 'get_layout' ? ['clock-weather', 'apps', 'battery'] : null;
+  });
+  const { container } = render(<Dock />);
+  await waitFor(() => expect(order(container)).toEqual(['clock-weather', 'apps', 'battery']));
+  expect(calls.filter(([c]) => c === 'get_layout')).toHaveLength(1);
+});
+
+test('falls back to the default layout when get_layout fails', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  mockIPC((cmd) => {
+    if (cmd === 'get_layout') throw new Error('no such command');
+    return null;
+  });
+  const { container } = render(<Dock />);
+  await waitFor(() => expect(order(container)).toEqual([...DEFAULT_LAYOUT]));
+});
+
+test('mock mode uses the default layout without asking Rust', () => {
+  const { container } = render(<Dock mockData={{ battery }} />);
+  expect(order(container)).toEqual([...DEFAULT_LAYOUT]);
+  expect(calls.some(([c]) => c === 'get_layout')).toBe(false);
 });
 
 test('reports its width (rounded up) to Rust once mounted', async () => {

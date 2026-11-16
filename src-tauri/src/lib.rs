@@ -118,6 +118,7 @@ pub fn run() {
             services::claude::refresh_claude,
             services::weather::search_city,
             settings::get_settings,
+            settings::get_layout,
             settings::update_settings,
             settings::open_settings_window,
             settings::show_dock_menu,
