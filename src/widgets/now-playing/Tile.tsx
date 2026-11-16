@@ -1,10 +1,8 @@
-import { useHiddenForFullscreen } from '../../lib/dockState';
 import t from '../tile.module.css';
 import s from './Tile.module.css';
 import type { MediaState } from './types';
 
 export function Tile({ data }: { data: MediaState | undefined }) {
-  const hiddenForFullscreen = useHiddenForFullscreen();
   const art = data?.has_session ? data.art : null;
   if (!data || !art) {
     return (
@@ -14,10 +12,10 @@ export function Tile({ data }: { data: MediaState | undefined }) {
     );
   }
   const label = [data.title, data.artist].filter(Boolean).join(' — ') || 'Now playing';
-  const spinning = data.playing && !hiddenForFullscreen;
+  // A still cover, playing or paused: a spin cost 12-25% of one core while music played.
   return (
     <div className={`${t.tile} ${s.media}`} title={label}>
-      <img className={`${s.round} ${s.cover} ${spinning ? s.spin : ''}`} src={art} alt={label} draggable={false} />
+      <img className={s.round} src={art} alt={label} draggable={false} />
     </div>
   );
 }
