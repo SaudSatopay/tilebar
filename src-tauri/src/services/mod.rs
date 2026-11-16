@@ -1,5 +1,6 @@
 pub mod claude;
 pub mod media;
+pub mod screentime;
 pub mod weather;
 
 use crate::emit::SnapshotStore;

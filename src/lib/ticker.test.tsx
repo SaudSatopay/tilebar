@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { freezeMinute, useMinute } from './ticker';
+import { freezeMinute, useHour, useMinute } from './ticker';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -35,4 +35,21 @@ test('a frozen minute is returned as-is and starts no timer', () => {
   const { result } = renderHook(() => useMinute());
   expect(result.current).toBe(at);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+test('useHour re-renders only when the hour changes', () => {
+  vi.setSystemTime(new Date(2026, 9, 11, 22, 58, 30));
+  let renders = 0;
+  const { result } = renderHook(() => {
+    renders += 1;
+    return useHour();
+  });
+  expect(result.current).toBe(22);
+  const first = renders;
+
+  act(() => vi.advanceTimersByTime(60_000)); // 22:59:30
+  act(() => vi.advanceTimersByTime(60_000)); // 23:00:30
+  expect(result.current).toBe(23);
+  expect(renders).toBe(first + 1);
+  expect(vi.getTimerCount()).toBe(1);
 });

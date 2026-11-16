@@ -1,0 +1,88 @@
+/* Fixed 280 px wide; the list area is always five rows tall (Rust sends at most five apps). */
+.popover {
+  box-sizing: border-box;
+  position: relative;
+  width: 280px;
+  padding: 14px 16px 10px;
+  color: var(--text-1);
+  font-family: var(--font-text);
+}
+
+.header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.title {
+  font: 700 13px/16px var(--font-display);
+}
+
+.when {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-2);
+}
+
+.total {
+  margin-left: auto;
+  font: 700 15px/18px var(--font-display);
+  font-variant-numeric: tabular-nums;
+}
+
+.list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 170px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 12px;
+  row-gap: 4px;
+  height: 30px;
+  align-items: baseline;
+}
+
+.name {
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.time {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.track {
+  grid-column: 1 / -1;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--chip-fill);
+}
+
+.fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--watch-blue);
+}
+
+.empty {
+  position: absolute;
+  inset: 44px 16px auto;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-2);
+}

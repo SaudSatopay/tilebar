@@ -1,4 +1,5 @@
 import { defineWidget } from '../types';
+import { Popover } from './Popover';
 import { Tile } from './Tile';
 import type { ScreenTimeToday } from './types';
 
@@ -8,4 +9,5 @@ export default defineWidget<ScreenTimeToday>({
   group: 'Productivity',
   event: 'widget:screen-time',
   Tile,
+  Popover,
 });

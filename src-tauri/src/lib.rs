@@ -141,6 +141,7 @@ pub fn run() {
                 claude.clone(),
                 weather.clone(),
                 Arc::new(services::media::MediaService::default()),
+                Arc::new(services::screentime::ScreenTimeService),
             ];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
@@ -165,6 +166,7 @@ pub fn run() {
             }
             RunEvent::ExitRequested { .. } => shell::taskbar::quit_and_restore(app),
             RunEvent::Exit => {
+                services::screentime::flush_and_stop();
                 shell::appbar::APPBAR.unregister();
                 drop(LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner).take());
             }
