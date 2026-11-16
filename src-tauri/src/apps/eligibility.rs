@@ -50,6 +50,17 @@ pub fn is_desktop(class: &str) -> bool {
     matches!(class, "Progman" | "WorkerW")
 }
 
+/// The window class DWM gives the stand-in ("ghost") it shows while a window is not
+/// responding. The hung window keeps its own button, so the ghost would be a second one.
+pub const GHOST_CLASS: &str = "Ghost";
+
+/// Windows that never get a button of their own, however eligible they look: shell UI
+/// ([`is_shell_ui`]), the desktop ([`is_desktop`]) and DWM's ghost of a hung window
+/// ([`GHOST_CLASS`]).
+pub fn is_never_an_app(class: &str, exe_file: &str) -> bool {
+    is_shell_ui(class, exe_file) || is_desktop(class) || class == GHOST_CLASS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,6 +89,23 @@ mod tests {
         assert!(is_desktop("Progman"));
         assert!(is_desktop("WorkerW"));
         assert!(!is_desktop("CabinetWClass"));
+    }
+    #[test]
+    fn dwm_ghost_of_a_hung_window_is_never_an_app() {
+        // DWM's stand-in for a window that stopped responding: the hung window keeps its own
+        // button, so the ghost must not add a second one (its process is DWM, often unreadable).
+        assert!(is_never_an_app("Ghost", ""));
+        assert!(is_never_an_app("Ghost", "dwm.exe"));
+        // The class match is exact: an app's own window class that merely contains the word is kept.
+        assert!(!is_never_an_app("GhostWriterMainWindow", "ghostwriter.exe"));
+    }
+    #[test]
+    fn shell_ui_and_the_desktop_are_never_apps_either() {
+        assert!(is_never_an_app("Shell_TrayWnd", "explorer.exe"));
+        assert!(is_never_an_app("Windows.UI.Core.CoreWindow", "SearchHost.exe"));
+        assert!(is_never_an_app("Progman", "explorer.exe"));
+        assert!(!is_never_an_app("Notepad", "notepad.exe"));
+        assert!(!is_never_an_app("CabinetWClass", "explorer.exe"));
     }
 
     fn w() -> WindowInfo { WindowInfo { visible: true, cloaked: false, tool_window: false, app_window: false, has_owner: false, title_empty: false, is_ours: false } }
