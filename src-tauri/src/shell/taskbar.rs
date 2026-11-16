@@ -97,8 +97,9 @@ pub enum Before<'a> {
     /// Startup. `restore_ok`: whether restoring `prev` (a run that left the taskbar hidden)
     /// worked, or `None` when nothing needed restoring. `trays`: taskbar windows found after it.
     Startup { prev: Option<&'a SavedTaskbar>, restore_ok: Option<bool>, trays: usize },
-    /// A mode switch while running. `hidden_with`: the saved state this process hid the taskbar
-    /// with, if it has it hidden.
+    /// A mode switch while this process has the taskbar hidden (one while it isn't hides
+    /// nothing: `settings::switch_taskbar`). `hidden_with`: the saved state it hid the taskbar
+    /// with; `None` only if that state is missing, which hiding after saving rules out.
     ModeSwitch { hidden_with: Option<&'a SavedTaskbar> },
 }
 
@@ -874,7 +875,7 @@ mod tests {
             let old = SavedTaskbar { was_autohide: was, ..saved(true, false) };
             assert_eq!(was_autohide_source(Before::ModeSwitch { hidden_with: Some(&old) }), WasAutohide::Known(was));
         }
-        // Not hidden by us (or no saved state): the live state is the user's own.
+        // No saved state to keep: the live state is all there is.
         assert_eq!(was_autohide_source(Before::ModeSwitch { hidden_with: None }), WasAutohide::Live);
     }
     #[test]
