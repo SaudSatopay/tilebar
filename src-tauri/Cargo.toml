@@ -1,8 +1,8 @@
 [package]
 name = "tilebar"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Tilebar: a widget dock that replaces the Windows taskbar"
+authors = ["Tilebar"]
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
