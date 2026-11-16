@@ -6,7 +6,6 @@ pub mod dock_window;
 pub mod fullscreen;
 pub mod geometry;
 pub mod idle;
-pub mod input;
 pub mod keys;
 pub mod ms_settings;
 pub mod msgwindow;
@@ -119,7 +118,7 @@ pub fn start_menu() {
     });
     if !posted {
         tracing::warn!("start_menu: no Shell_TrayWnd to post SC_TASKLIST to; pressing the Windows key");
-        input::press_win();
+        keys::press_win();
     }
 }
 
