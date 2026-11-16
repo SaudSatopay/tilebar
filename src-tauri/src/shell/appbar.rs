@@ -45,7 +45,7 @@ struct State {
 }
 
 /// Physical-pixel rect and scale (1.0 = 96 DPI) of the primary monitor, which holds the dock.
-fn primary_monitor() -> Option<(Rect, f64)> {
+pub(super) fn primary_monitor() -> Option<(Rect, f64)> {
     unsafe {
         let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };

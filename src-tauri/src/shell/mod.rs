@@ -3,6 +3,7 @@
 
 pub mod appbar;
 pub mod dock_window;
+pub mod fullscreen;
 pub mod geometry;
 pub mod msgwindow;
 pub mod taskbar;
@@ -44,6 +45,12 @@ pub fn setup(app: &App) -> anyhow::Result<()> {
     appbar::APPBAR.register(hwnd, Edge::Bottom);
     appbar::APPBAR.reposition();
     dock_window::show_no_activate(hwnd);
+    // After the show above, so its first evaluation decides the dock's visibility.
+    fullscreen::start(
+        app.handle().clone(),
+        app.state::<crate::emit::SnapshotStore>().inner().clone(),
+        app.state::<crate::services::Paused>().inner().clone(),
+    )?;
     Ok(())
 }
 

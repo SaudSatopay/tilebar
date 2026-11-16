@@ -85,12 +85,15 @@ pub fn run() {
     install_console_ctrl_handler();
     let cfg = config::Config::load(&config::data_dir());
     let snapshots = emit::SnapshotStore::default();
+    // One flag for services and the fullscreen watcher: managed for the shell, cloned into ServiceCtx.
+    let paused = Arc::new(AtomicBool::new(false));
 
     tauri::Builder::default()
         // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_opener::init())
         .manage(snapshots.clone())
+        .manage(services::Paused(paused.clone()))
         .manage(Mutex::new(cfg.clone()))
         .invoke_handler(tauri::generate_handler![
             emit::snapshot,
@@ -102,7 +105,7 @@ pub fn run() {
             let ctx = services::ServiceCtx {
                 app: app.handle().clone(),
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),
-                paused: Arc::new(AtomicBool::new(false)),
+                paused: paused.clone(),
             };
             // Widget services are registered by later tasks.
             let all: Vec<Arc<dyn services::Service>> = Vec::new();

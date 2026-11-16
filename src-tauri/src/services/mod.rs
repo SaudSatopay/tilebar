@@ -10,6 +10,10 @@ pub trait Service: Send + Sync {
     fn stop(&self);
 }
 
+/// Managed handle to the flag in `ServiceCtx::paused`, so shell code can set it.
+#[derive(Clone)]
+pub struct Paused(pub Arc<AtomicBool>);
+
 #[derive(Clone)]
 pub struct ServiceCtx {
     pub app: AppHandle,

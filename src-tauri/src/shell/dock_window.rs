@@ -16,7 +16,7 @@ use tauri::WebviewWindow;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
+    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, HWND_TOPMOST,
     STYLESTRUCT, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_DESTROY, WM_DPICHANGED, WM_NCDESTROY, WM_STYLECHANGING,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
@@ -77,13 +77,15 @@ pub fn place(hwnd: HWND, r: Rect) {
     }
 }
 
-/// Shows the dock without activating it.
+/// Shows the dock without activating it. Async: safe from any thread without blocking on the
+/// dock's thread.
 pub fn show_no_activate(hwnd: HWND) {
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+    let _ = unsafe { ShowWindowAsync(hwnd, SW_SHOWNA) };
 }
 
+/// Hides the dock (async, like [`show_no_activate`]).
 pub fn hide(hwnd: HWND) {
-    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    let _ = unsafe { ShowWindowAsync(hwnd, SW_HIDE) };
 }
 
 /// Logs the dock's extended style bits that matter here.
