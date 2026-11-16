@@ -127,9 +127,8 @@ fn window(app: &AppHandle) -> anyhow::Result<WebviewWindow> {
 /// Tauri synthesizes `Focused` from the WebView2 controller's focus, so focus moving into the
 /// popover's own webview doesn't count as a loss. Without the window the dock runs on, popover-less.
 ///
-/// A press on the dock is a focus loss too, and it leaves the dock as the foreground window
-/// ([`BLUR_TOGGLE_WINDOW`]): then the foreground goes back to the app that had it, as after a
-/// dock menu.
+/// A press on the dock is a focus loss too ([`BLUR_TOGGLE_WINDOW`]); it is remembered so the
+/// tile's click that follows doesn't reopen the popover.
 pub fn setup(app: &App) {
     let popover = match window(app.handle()) {
         Ok(w) => w,
@@ -143,8 +142,6 @@ pub fn setup(app: &App) {
         if let WindowEvent::Focused(false) = event {
             if let Some(widget) = hide(&handle) {
                 *LAST_BLUR.lock().unwrap_or_else(PoisonError::into_inner) = Some((widget, Instant::now()));
-                let dock = dock_window::hwnd().0 as isize;
-                apps::actions::hand_back_foreground(&handle, move |fg| fg == dock);
             }
         }
     });
@@ -237,6 +234,10 @@ pub fn hide_popover(app: AppHandle) {
 }
 
 /// Hides the popover; returns the widget it was showing, or `None` if it was already hidden.
+///
+/// A press on the dock while the popover had focus left the dock as the foreground window
+/// ([`BLUR_TOGGLE_WINDOW`]), whichever path hides it (focus loss, the dock's `hide_popover`, a
+/// toggle): then the foreground goes back to the app that had it, as after a dock menu.
 fn hide(app: &AppHandle) -> Option<String> {
     let widget = current().take()?.widget;
     if let Ok(popover) = window(app) {
@@ -244,6 +245,8 @@ fn hide(app: &AppHandle) -> Option<String> {
             tracing::warn!("popover: hide failed: {e}");
         }
     }
+    let dock = dock_window::hwnd().0 as isize;
+    apps::actions::hand_back_foreground(app, move |fg| fg == dock);
     Some(widget)
 }
 
