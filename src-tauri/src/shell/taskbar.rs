@@ -145,18 +145,25 @@ fn record_exit(saved: &mut SavedTaskbar, restored: bool) {
     saved.clean_shutdown = restored;
 }
 
-/// [`record_exit`], but only into a state that is this run's: one it saved (`saved.pid ==
-/// own_pid`) or one it hid the taskbar with (`hid`). Any other is an earlier run's, still in
-/// the config because startup bailed before saving its own (no taskbar windows, no watchdog).
-/// It may owe a restore; marking it clean would make the next start skip that restore, so it
-/// is left for the next start. A pid of 0 (a config from before runs recorded their pid) is
-/// never this run's unless it hid. Returns whether it recorded.
-fn record_exit_if_ours(saved: &mut SavedTaskbar, restored: bool, own_pid: u32, hid: bool) -> bool {
-    let ours = hid || (saved.pid != 0 && saved.pid == own_pid);
-    if ours {
-        record_exit(saved, restored);
+/// Whether quit records a clean shutdown ([`record_exit`]): its own restore worked, or there was
+/// nothing of ours to restore (`outcome` of [`restore_hidden`]), and no earlier restore in this
+/// process failed (`restore_incomplete`). Earlier ones include startup's restore of a run that
+/// left the taskbar hidden: if that failed and startup then bailed, the config still holds that
+/// run's state, and recording "unclean" leaves it owed, unchanged, for the next start. If it
+/// worked, the restore is no longer owed, and a clean record keeps the next start from redoing it
+/// over whatever the user has changed since.
+fn quit_restored(outcome: &anyhow::Result<bool>, restore_incomplete: bool) -> bool {
+    outcome.is_ok() && !restore_incomplete
+}
+
+/// The saved state to keep when startup saved `ours` and then failed to hide: `ours`, marked not
+/// hidden (nothing was), unless startup's restore of `prev` failed: that restore is still owed,
+/// so `prev` goes back unchanged for the next start.
+fn state_after_failed_hide(prev: Option<&SavedTaskbar>, restore_ok: Option<bool>, ours: &SavedTaskbar) -> SavedTaskbar {
+    match (prev, restore_ok) {
+        (Some(prev), Some(false)) => prev.clone(),
+        _ => SavedTaskbar { hidden_by_us: false, ..ours.clone() },
     }
-    ours
 }
 
 /// What is still wrong after a restore, from `ABM_GETSTATE` and every tray's visibility.
@@ -436,15 +443,15 @@ pub fn startup(cfg: &mut Config, dir: &Path) -> anyhow::Result<()> {
         anyhow::bail!("no taskbar windows (Explorer not running?); not hiding the taskbar this run");
     };
     state.was_autohide = was_autohide;
-    remove_restored_markers(dir);
     watchdog::spawn().context("starting the watchdog")?;
-    cfg.saved_taskbar = Some(state);
+    cfg.saved_taskbar = Some(state.clone());
     cfg.save(dir).context("saving the taskbar state")?;
+    // Only now: a start that bailed above still needs the marker for the config it left alone.
+    remove_restored_markers(dir);
     if let Err(e) = apply_hide(cfg.taskbar_mode, was_autohide) {
-        // Nothing was hidden: don't let a later start or the watchdog "restore" this state.
-        if let Some(s) = cfg.saved_taskbar.as_mut() {
-            s.hidden_by_us = false;
-        }
+        // Nothing was hidden: don't let a later start or the watchdog "restore" this state, but
+        // keep a restore that is still owed.
+        cfg.saved_taskbar = Some(state_after_failed_hide(prev.as_ref(), restore_ok, &state));
         if let Err(save) = cfg.save(dir) {
             tracing::error!("taskbar: saving the not-hidden state: {save:#}");
         }
@@ -454,36 +461,27 @@ pub fn startup(cfg: &mut Config, dir: &Path) -> anyhow::Result<()> {
 }
 
 /// The single exit path: restores the taskbar, gives back the AppBar band, records a clean
-/// shutdown in the config (only into this run's saved state: [`record_exit_if_ours`]), then
-/// exits. Only the first call does anything.
+/// shutdown in the config (only if every restore in this process worked: [`quit_restored`]),
+/// then exits. Only the first call does anything.
 pub fn quit_and_restore(app: &AppHandle) {
     if QUITTING.swap(true, Ordering::AcqRel) {
         return;
     }
     tracing::info!("quit: restoring the taskbar");
     let outcome = restore_hidden();
-    // Ok(false): this process wasn't hiding it; an error means it was, and the restore failed.
-    let hid = !matches!(outcome, Ok(false));
-    let restored = match outcome {
-        Ok(true) => true,
-        Ok(false) => {
-            tracing::info!("quit: the taskbar was not hidden by this process");
-            true
-        }
-        Err(e) => {
-            tracing::error!("quit: taskbar restore: {e:#}");
-            false
-        }
-    };
-    // An earlier restore in this process (panic hook, WM_ENDSESSION) may have failed too.
-    let restored = restored && !RESTORE_INCOMPLETE.load(Ordering::Acquire);
+    match &outcome {
+        Ok(true) => {}
+        Ok(false) => tracing::info!("quit: the taskbar was not hidden by this process"),
+        Err(e) => tracing::error!("quit: taskbar restore: {e:#}"),
+    }
+    // An earlier restore in this process (startup, panic hook, WM_ENDSESSION) may have failed too.
+    let restored = quit_restored(&outcome, RESTORE_INCOMPLETE.load(Ordering::Acquire));
     appbar::APPBAR.unregister();
-    record_shutdown(app, restored, hid);
+    record_shutdown(app, restored);
     app.exit(0);
 }
 
-/// `hid`: this process had the taskbar hidden when quit began ([`record_exit_if_ours`]).
-fn record_shutdown(app: &AppHandle, restored: bool, hid: bool) {
+fn record_shutdown(app: &AppHandle, restored: bool) {
     let Some(state) = app.try_state::<Mutex<Config>>() else {
         tracing::error!("quit: no config state; shutdown not recorded");
         return;
@@ -492,13 +490,7 @@ fn record_shutdown(app: &AppHandle, restored: bool, hid: bool) {
     let Some(saved) = cfg.saved_taskbar.as_mut() else {
         return;
     };
-    if !record_exit_if_ours(saved, restored, std::process::id(), hid) {
-        tracing::info!(
-            "quit: the saved taskbar state is an earlier run's (pid {}); left as it is for the next start",
-            saved.pid
-        );
-        return;
-    }
+    record_exit(saved, restored);
     match cfg.save(&config::data_dir()) {
         Ok(()) if restored => tracing::info!("quit: clean shutdown recorded"),
         Ok(()) => tracing::warn!("quit: restore incomplete; recorded as unclean so the watchdog restores again"),
@@ -840,43 +832,47 @@ mod tests {
         assert!(watchdog_should_restore(Some(&s)));
         assert_eq!((s.was_autohide, s.pid), (false, 7));
     }
-    // Task 17c F1: a clean quit after a bailed startup must not mark the earlier run's state
-    // clean, or the next start skips the restore it still owes.
+    // Task 17c F1 correction: a restore still owed after a bailed startup stays owed because the
+    // failed startup restore makes quit record "unclean" (RESTORE_INCOMPLETE), unchanged.
     #[test]
-    fn quit_records_its_exit_into_a_state_this_process_saved() {
-        let mut s = SavedTaskbar { pid: 4242, ..saved(true, false) };
-        assert!(record_exit_if_ours(&mut s, true, 4242, false));
-        assert_eq!((s.hidden_by_us, s.clean_shutdown), (false, true));
-        let mut s = SavedTaskbar { pid: 4242, ..saved(true, false) };
-        assert!(record_exit_if_ours(&mut s, false, 4242, true));
-        assert_eq!((s.hidden_by_us, s.clean_shutdown), (true, false), "a failed restore stays owed");
-    }
-    #[test]
-    fn quit_leaves_an_earlier_runs_state_alone_when_it_never_hid_the_taskbar() {
-        // Startup bailed (restore failed, then no trays or no watchdog): the config still holds
-        // pid 7's state, which owes a restore.
-        let before = saved(true, false);
-        let mut s = before.clone();
-        assert!(!record_exit_if_ours(&mut s, true, 4242, false));
-        assert_eq!(s, before);
+    fn a_failed_startup_restore_leaves_the_owed_state_unchanged_at_quit() {
+        // Startup's restore of pid 7's leftover failed, then startup bailed (no trays, or no
+        // watchdog): the config still holds pid 7's state. Nothing of ours is hidden at quit.
+        let owed = saved(true, false);
+        let mut s = owed.clone();
+        record_exit(&mut s, quit_restored(&Ok(false), true));
+        assert_eq!(s, owed);
         assert!(matches!(startup_action(Some(&s), false), StartupAction::RestoreThenProceed));
-        assert!(watchdog_should_restore(Some(&s)));
     }
     #[test]
-    fn a_legacy_state_without_a_pid_is_not_ours_unless_we_hid() {
-        let before = SavedTaskbar { pid: 0, ..saved(true, false) };
-        let mut s = before.clone();
-        assert!(!record_exit_if_ours(&mut s, true, 4242, false));
-        assert_eq!(s, before);
-        assert!(record_exit_if_ours(&mut s, true, 4242, true));
-        assert_eq!((s.hidden_by_us, s.clean_shutdown), (false, true));
-    }
-    #[test]
-    fn quit_records_its_exit_whenever_it_hid_the_taskbar() {
-        // Defensive: hiding always saves this run's state first, so the pid should match anyway.
+    fn an_owed_restore_already_done_at_startup_is_recorded_clean() {
+        // Startup restored pid 7's leftover, then bailed (no watchdog). The restore is done: the
+        // next start must not redo it over whatever the user has changed since.
         let mut s = saved(true, false);
-        assert!(record_exit_if_ours(&mut s, true, 4242, true));
+        record_exit(&mut s, quit_restored(&Ok(false), false));
         assert_eq!((s.hidden_by_us, s.clean_shutdown), (false, true));
+        assert!(matches!(startup_action(Some(&s), false), StartupAction::Proceed));
+    }
+    #[test]
+    fn a_failed_restore_anywhere_in_the_run_makes_quit_record_unclean() {
+        assert!(quit_restored(&Ok(true), false));
+        assert!(!quit_restored(&Ok(true), true), "an earlier restore (panic hook, WM_ENDSESSION) failed");
+        assert!(!quit_restored(&Err(anyhow::anyhow!("trays still hidden")), false));
+    }
+    #[test]
+    fn a_failed_hide_at_startup_keeps_a_restore_that_is_still_owed() {
+        let prev = SavedTaskbar { was_autohide: true, ..saved(true, false) };
+        let ours = SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false, pid: 4242 };
+        // The startup restore of prev failed: prev goes back unchanged, still owed.
+        let kept = state_after_failed_hide(Some(&prev), Some(false), &ours);
+        assert_eq!(kept, prev);
+        assert!(matches!(startup_action(Some(&kept), false), StartupAction::RestoreThenProceed));
+        // Nothing owed (the restore worked, or none was needed): this run's state, not hidden.
+        for (p, ok) in [(Some(&prev), Some(true)), (None, None)] {
+            let kept = state_after_failed_hide(p, ok, &ours);
+            assert_eq!(kept, SavedTaskbar { hidden_by_us: false, ..ours.clone() });
+            assert!(!watchdog_should_restore(Some(&kept)));
+        }
     }
     #[test]
     fn restore_check_accepts_only_the_exact_state() {
