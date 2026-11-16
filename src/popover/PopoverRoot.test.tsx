@@ -49,7 +49,18 @@ const counter = (id: string) =>
     Popover: ({ data }) => <p>{`${id} ${data?.n ?? 'none'}`}</p>,
   });
 const plain = defineWidget({ id: 'plain', name: 'Plain', group: 'Test', event: 'widget:plain', Tile: () => null });
-const widgets = { alpha: counter('alpha'), beta: counter('beta'), plain } as Record<string, WidgetDef>;
+const broken = defineWidget<{ n: number }>({
+  id: 'broken',
+  name: 'Broken',
+  group: 'Test',
+  event: 'widget:broken',
+  Tile: () => null,
+  Popover: () => {
+    throw new Error('popover bug');
+  },
+});
+const empty = defineWidget({ id: 'empty', name: 'Empty', group: 'Test', event: '', Tile: () => null, Popover: () => null });
+const widgets = { alpha: counter('alpha'), beta: counter('beta'), plain, broken, empty } as Record<string, WidgetDef>;
 
 const named = (cmd: string) => calls.filter(([c]) => c === cmd);
 
@@ -140,4 +151,42 @@ test('a widget without a Popover renders nothing and hides the popover', async (
   await waitFor(() => expect(named('hide_popover')).toHaveLength(1));
   expect(container).toBeEmptyDOMElement();
   expect(named('set_popover_content_size')).toEqual([]);
+});
+
+test('a Popover that throws is contained: logged, popover hidden, the others still work', async () => {
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  snapshots['widget:alpha'] = { n: 1 };
+  render(<PopoverRoot widgets={widgets} />);
+  await mounted();
+  await show('broken');
+  await waitFor(() => expect(named('hide_popover')).toEqual([['hide_popover', {}]]));
+  expect(errors).toHaveBeenCalledWith('popover: broken failed to render', expect.any(Error));
+  expect(named('set_popover_content_size')).toEqual([]);
+  await show('alpha');
+  expect(await screen.findByText('alpha 1')).toBeInTheDocument();
+  expect(named('set_popover_content_size')).toEqual([
+    ['set_popover_content_size', { widget: 'alpha', width: 301, height: 112 }],
+  ]);
+});
+
+test('a Popover that throws gets a fresh try on its next show', async () => {
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  render(<PopoverRoot widgets={widgets} />);
+  await mounted();
+  await show('broken');
+  await show('broken');
+  await waitFor(() => expect(named('hide_popover')).toHaveLength(2));
+});
+
+test('content that measures 0 × 0 at show time is reported and hidden, not shown', async () => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
+    x: 0, y: 0, left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, toJSON: () => ({}),
+  } as DOMRect);
+  render(<PopoverRoot widgets={widgets} />);
+  await mounted();
+  await show('empty');
+  expect(named('hide_popover')).toEqual([['hide_popover', {}]]);
+  expect(named('set_popover_content_size')).toEqual([]);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('empty rendered no content'));
 });

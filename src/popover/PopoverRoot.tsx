@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Component, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type { PopoverShow } from '../lib/bindings/PopoverShow';
 import { cmd, snapshot } from '../lib/ipc';
@@ -8,6 +8,10 @@ import type { WidgetDef } from '../widgets/types';
 import styles from './PopoverRoot.module.css';
 
 const SHOW_EVENT = 'popover:show';
+
+function hide() {
+  cmd.hidePopover().catch((err) => console.warn('hide_popover failed', err));
+}
 
 /** The widget to show; `seq` changes on every show, even of the same widget. */
 interface Shown {
@@ -65,7 +69,7 @@ export function PopoverRoot({ widgets = registry }: { widgets?: Record<string, W
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') cmd.hidePopover().catch((err) => console.warn('hide_popover failed', err));
+      if (e.key === 'Escape') hide();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -73,7 +77,7 @@ export function PopoverRoot({ widgets = registry }: { widgets?: Record<string, W
 
   // Nothing to show for this widget: let Rust drop the pending popover.
   useEffect(() => {
-    if (shown && !known) cmd.hidePopover().catch((err) => console.warn('hide_popover failed', err));
+    if (shown && !known) hide();
   }, [shown, known]);
 
   return (
@@ -98,10 +102,37 @@ function LiveSlot({ def, seq }: { def: WidgetDef; seq: number | null }) {
 function Content({ def, data, seq }: { def: WidgetDef; data: unknown; seq: number | null }) {
   if (seq === null || !def.Popover) return null;
   return (
-    <Panel widget={def.id} seq={seq}>
-      <def.Popover data={data} />
-    </Panel>
+    <PopoverBoundary widget={def.id} seq={seq}>
+      <Panel widget={def.id} seq={seq}>
+        <def.Popover data={data} />
+      </Panel>
+    </PopoverBoundary>
   );
+}
+
+/**
+ * Contains a Popover that throws: logs it and hides the popover, instead of unmounting every
+ * widget's popover with it. The next show of that widget (a new `seq`) tries again.
+ */
+class PopoverBoundary extends Component<{ widget: string; seq: number; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: unknown) {
+    console.error(`popover: ${this.props.widget} failed to render`, error);
+    hide();
+  }
+
+  componentDidUpdate(prev: { seq: number }) {
+    if (prev.seq !== this.props.seq && this.state.failed) this.setState({ failed: false });
+  }
+
+  render() {
+    return this.state.failed ? null : this.props.children;
+  }
 }
 
 /** Reports the panel's size (CSS px, rounded up); 0 × 0 (not laid out) is not reported. */
@@ -117,14 +148,20 @@ function report(el: HTMLElement, widget: string): string | null {
 /**
  * The glass panel the window is sized to. It reports its size synchronously after every show
  * (a layout effect works in the hidden window, where no frames run; Rust shows the window on
- * that report) and again whenever its content resizes while shown.
+ * that report) and again whenever its content resizes while shown. Content that measures 0 × 0
+ * at show time is a broken Popover: it is reported and the popover hidden, never shown empty.
  */
 function Panel({ widget, seq, children }: { widget: string; seq: number; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const last = useRef<string | null>(null);
 
   useLayoutEffect(() => {
-    if (ref.current) last.current = report(ref.current, widget);
+    if (!ref.current) return;
+    last.current = report(ref.current, widget);
+    if (last.current === null) {
+      console.warn(`popover: ${widget} rendered no content (0 × 0); hiding it`);
+      hide();
+    }
   }, [widget, seq]);
 
   useEffect(() => {

@@ -13,9 +13,9 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -28,9 +28,11 @@ use windows::Graphics::Imaging::{
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
-use windows::Storage::Streams::{DataReader, DataWriter, IInputStream, IRandomAccessStreamReference, InMemoryRandomAccessStream};
+use windows::Storage::Streams::{DataReader, DataWriter, IInputStream, InMemoryRandomAccessStream};
+use windows_future::{AsyncOperationCompletedHandler, IAsyncOperation};
 
 use super::{Service, ServiceCtx};
 use crate::dockimg;
@@ -43,6 +45,10 @@ const ART_MAX_PX: u32 = 320;
 const ART_KEEP: usize = 64;
 /// Thumbnails larger than this are not read.
 const ART_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Longest wait for a cross-process WinRT call (the media broker, or the app behind a session).
+const CALL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest wait for the session manager, which can be slow to come up at logon.
+const MANAGER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Payload of `widget:now-playing`.
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq, TS)]
@@ -95,20 +101,68 @@ pub fn media_command(cmd: MediaCmd) {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The parts of a WinRT async operation that a bounded wait needs; tests substitute a fake.
+trait AsyncOp {
+    type Output;
+    /// Arranges for `done` to be signalled when the operation finishes (at once if it has).
+    fn on_complete(&self, done: SyncSender<()>) -> anyhow::Result<()>;
+    fn results(&self) -> anyhow::Result<Self::Output>;
+    fn cancel(&self);
+}
+
+impl<T: RuntimeType + 'static> AsyncOp for IAsyncOperation<T> {
+    type Output = T;
+
+    fn on_complete(&self, done: SyncSender<()>) -> anyhow::Result<()> {
+        self.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+            let _ = done.try_send(());
+            Ok(())
+        }))?;
+        Ok(())
+    }
+
+    fn results(&self) -> anyhow::Result<T> {
+        Ok(self.GetResults()?)
+    }
+
+    fn cancel(&self) {
+        let _ = self.Cancel();
+    }
+}
+
+/// Waits at most `timeout` for `op`, then cancels it and fails. `join()` waits forever, so a hung
+/// source app (a stalled thumbnail, a "Not responding" player) would freeze Now Playing, leave
+/// [`is_playing`] stale and keep the service from stopping.
+fn wait<O: AsyncOp>(op: &O, timeout: Duration) -> anyhow::Result<O::Output> {
+    let (done, finished) = mpsc::sync_channel(1);
+    op.on_complete(done)?;
+    match finished.recv_timeout(timeout) {
+        Ok(()) => op.results(),
+        Err(e) => {
+            op.cancel();
+            anyhow::bail!("no result within {timeout:?} ({e})")
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Msg {
     Session,
     Properties,
     Playback,
+    /// The art worker's result for art request `.0`: the art URL, or none if the fetch failed.
+    Art(u64, Option<String>),
     Stop,
 }
 
-/// What a burst of messages asks the media thread to re-read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// What a burst of messages asks the media thread to do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Dirty {
     session: bool,
     properties: bool,
     playback: bool,
+    /// The newest art result in the burst.
+    art: Option<(u64, Option<String>)>,
 }
 
 impl Dirty {
@@ -118,6 +172,7 @@ impl Dirty {
             Msg::Session => self.session = true,
             Msg::Properties => self.properties = true,
             Msg::Playback => self.playback = true,
+            Msg::Art(generation, art) => self.art = Some((generation, art)),
             Msg::Stop => return false,
         }
         true
@@ -147,26 +202,61 @@ struct Track {
     art: Option<String>,
 }
 
-/// `fresh`, keeping the previous art when `fresh` has none but is the same track: apps often fail
-/// to serve a thumbnail for a moment while they update it.
-fn keep_art(prev: &Track, fresh: Track) -> Track {
-    if fresh.art.is_none() && fresh.title == prev.title && fresh.artist == prev.artist {
-        Track { art: prev.art.clone(), ..fresh }
-    } else {
-        fresh
-    }
+/// What the media thread publishes, built from what it has read so far. Text and play state are
+/// published as soon as they are read; art follows from the art worker as a later update, tagged
+/// with the read it belongs to so a stale fetch can't land on a newer track.
+#[derive(Debug, Default)]
+struct Model {
+    has_session: bool,
+    track: Track,
+    playing: bool,
+    /// Bumped by every properties read and session change; art results carry the value they were
+    /// requested under.
+    art_generation: u64,
 }
 
-fn media_state(has_session: bool, track: &Track, playing: bool) -> MediaState {
-    if !has_session {
-        return MediaState::default();
+impl Model {
+    fn session_changed(&mut self, has_session: bool) {
+        self.has_session = has_session;
+        self.track = Track::default();
+        self.art_generation += 1;
     }
-    MediaState {
-        has_session,
-        title: track.title.clone(),
-        artist: track.artist.clone(),
-        playing,
-        art: track.art.clone(),
+
+    /// A properties read: the new text, publishable at once. The art carries over only for the
+    /// same track (apps often serve no thumbnail for a moment while they update it); a new track
+    /// has none until its fetch lands. Returns the generation to tag that fetch with.
+    fn text_read(&mut self, title: String, artist: String) -> u64 {
+        let same = self.track.title == title && self.track.artist == artist;
+        let art = if same { self.track.art.take() } else { None };
+        self.track = Track { title, artist, art };
+        self.art_generation += 1;
+        self.art_generation
+    }
+
+    fn read_failed(&mut self) {
+        self.track = Track::default();
+        self.art_generation += 1;
+    }
+
+    /// The art worker's result: applied only to the read it was requested for. A failed fetch
+    /// keeps the art the track already has.
+    fn art_fetched(&mut self, generation: u64, art: Option<String>) {
+        if generation == self.art_generation && art.is_some() {
+            self.track.art = art;
+        }
+    }
+
+    fn state(&self) -> MediaState {
+        if !self.has_session {
+            return MediaState::default();
+        }
+        MediaState {
+            has_session: true,
+            title: self.track.title.clone(),
+            artist: self.track.artist.clone(),
+            playing: self.playing,
+            art: self.track.art.clone(),
+        }
     }
 }
 
@@ -174,7 +264,7 @@ fn media_state(has_session: bool, track: &Track, playing: bool) -> MediaState {
 fn notify<S: RuntimeType + 'static, A: RuntimeType + 'static>(tx: &Sender<Msg>, msg: Msg) -> TypedEventHandler<S, A> {
     let tx = tx.clone();
     TypedEventHandler::new(move |_, _| {
-        let _ = tx.send(msg);
+        let _ = tx.send(msg.clone());
         Ok(())
     })
 }
@@ -220,45 +310,64 @@ impl Watched {
     }
 }
 
-/// Title, artist (album artist when the app sets no artist) and art of `session`'s track.
-fn read_track(session: &Session) -> anyhow::Result<Track> {
-    let props = session.TryGetMediaPropertiesAsync()?.join()?;
+/// Title and artist (album artist when the app sets no artist) of `session`'s track, plus the
+/// properties object the art worker reads the thumbnail from.
+fn read_properties(session: &Session) -> anyhow::Result<(String, String, MediaProperties)> {
+    let props = wait(&session.TryGetMediaPropertiesAsync()?, CALL_TIMEOUT)?;
     let title = props.Title()?.to_string_lossy();
     let mut artist = props.Artist()?.to_string_lossy();
     if artist.is_empty() {
         artist = props.AlbumArtist().map(|a| a.to_string_lossy()).unwrap_or_default();
     }
-    let art = match props.Thumbnail() {
-        Ok(thumbnail) => match cache_thumbnail(&thumbnail) {
-            Ok(name) => Some(dockimg::url("art", &name)),
-            Err(e) => {
-                tracing::debug!("media: no art: {e:#}");
-                None
-            }
-        },
-        Err(_) => None,
-    };
-    Ok(Track { title, artist, art })
+    Ok((title, artist, props))
 }
 
 fn read_playing(session: &Session) -> bool {
     session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|s| s == PlaybackStatus::Playing)
 }
 
-/// Reads the first `size` bytes of `input`.
+/// Reads the first `size` bytes of `input`, waiting at most [`CALL_TIMEOUT`] (a thumbnail stream
+/// is served by the source app).
 fn read_input(input: &IInputStream, size: u64) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(size > 0 && size <= ART_MAX_BYTES, "unexpected size {size}");
     let reader = DataReader::CreateDataReader(input)?;
-    let loaded = reader.LoadAsync(size as u32)?.join()?;
+    let loaded = wait(&reader.LoadAsync(size as u32)?, CALL_TIMEOUT)?;
     let mut buf = vec![0u8; loaded as usize];
     reader.ReadBytes(&mut buf)?;
     Ok(buf)
 }
 
-fn cache_thumbnail(thumbnail: &IRandomAccessStreamReference) -> anyhow::Result<String> {
-    let stream = thumbnail.OpenReadAsync()?.join()?;
+/// The track's cover art as a cached PNG; returns its file name.
+fn cache_thumbnail(props: &MediaProperties) -> anyhow::Result<String> {
+    let stream = wait(&props.Thumbnail()?.OpenReadAsync()?, CALL_TIMEOUT)?;
     let bytes = read_input(&stream.GetInputStreamAt(0)?, stream.Size()?)?;
     cache_art(&dockimg::cache_dir("art"), &bytes, |b| to_png(b, ART_MAX_PX))
+}
+
+/// Fetches cover art off the media thread, so a slow thumbnail never holds back title or play
+/// state. Takes `(generation, properties)` requests, skips any a newer one has replaced, and posts
+/// `Msg::Art` back. Ends when the request sender is dropped.
+fn spawn_art_worker(results: Sender<Msg>) -> std::io::Result<Sender<(u64, MediaProperties)>> {
+    let (requests, rx) = mpsc::channel::<(u64, MediaProperties)>();
+    std::thread::Builder::new().name("media-art".into()).spawn(move || {
+        while let Ok(mut request) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                request = newer;
+            }
+            let (generation, props) = request;
+            let art = match cache_thumbnail(&props) {
+                Ok(name) => Some(dockimg::url("art", &name)),
+                Err(e) => {
+                    tracing::debug!("media: no art: {e:#}");
+                    None
+                }
+            };
+            if results.send(Msg::Art(generation, art)).is_err() {
+                break;
+            }
+        }
+    })?;
+    Ok(requests)
 }
 
 /// FNV-1a (64-bit): names art files by content, stable across builds (unlike `DefaultHasher`).
@@ -276,7 +385,8 @@ fn fit_within(w: u32, h: u32, max: u32) -> (u32, u32) {
     (side(w), side(h))
 }
 
-/// Any image WIC decodes (JPEG, PNG, BMP, ...) as PNG, scaled down to fit `max_px`.
+/// Any image WIC decodes (JPEG, PNG, BMP, ...) as PNG, scaled down to fit `max_px`. Its `join()`s
+/// wait on in-process WIC work over in-memory streams, never on another app.
 fn to_png(bytes: &[u8], max_px: u32) -> anyhow::Result<Vec<u8>> {
     let input = InMemoryRandomAccessStream::new()?;
     let writer = DataWriter::CreateDataWriter(&input)?;
@@ -380,10 +490,10 @@ impl Service for MediaService {
 fn run(ctx: ServiceCtx, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let emitter = ChangeEmitter::<MediaState>::new(ctx.app, EVENT, ctx.snapshots);
     emitter.emit(MediaState::default());
-    let manager = match Manager::RequestAsync().and_then(|op| op.join()) {
+    let manager = match Manager::RequestAsync().map_err(anyhow::Error::from).and_then(|op| wait(&op, MANAGER_TIMEOUT)) {
         Ok(m) => m,
         Err(e) => {
-            tracing::error!("media: session manager unavailable: {e}");
+            tracing::error!("media: session manager unavailable: {e:#}");
             return;
         }
     };
@@ -392,33 +502,42 @@ fn run(ctx: ServiceCtx, tx: Sender<Msg>, rx: Receiver<Msg>) {
         tracing::warn!("media: CurrentSessionChanged not registered: {e}");
     }
     *shared_manager() = Some(manager.clone());
+    let art_requests = spawn_art_worker(tx.clone())
+        .inspect_err(|e| tracing::warn!("media: no art worker, art disabled: {e}"))
+        .ok();
 
     let mut watched = Watched::default();
-    let mut track = Track::default();
-    let mut playing = false;
-    let mut dirty = Dirty { session: true, properties: true, playback: true };
+    let mut model = Model::default();
+    let mut dirty = Dirty { session: true, properties: true, playback: true, art: None };
     loop {
         if dirty.session {
             watched.rebind(&manager, &tx);
-            track = Track::default();
+            model.session_changed(watched.session().is_some());
             dirty.properties = true;
             dirty.playback = true;
         }
+        if dirty.playback {
+            model.playing = watched.session().is_some_and(read_playing);
+        }
         if dirty.properties {
-            let fresh = watched.session().map(read_track);
-            track = match fresh {
-                Some(Ok(fresh)) => keep_art(&track, fresh),
+            match watched.session().map(read_properties) {
+                Some(Ok((title, artist, props))) => {
+                    let generation = model.text_read(title, artist);
+                    if let Some(requests) = &art_requests {
+                        let _ = requests.send((generation, props));
+                    }
+                }
                 Some(Err(e)) => {
                     tracing::debug!("media: properties unavailable: {e:#}");
-                    Track::default()
+                    model.read_failed();
                 }
-                None => Track::default(),
-            };
+                None => model.read_failed(),
+            }
         }
-        if dirty.playback {
-            playing = watched.session().is_some_and(read_playing);
+        if let Some((generation, art)) = dirty.art.take() {
+            model.art_fetched(generation, art);
         }
-        let state = media_state(watched.session().is_some(), &track, playing);
+        let state = model.state();
         PLAYING.store(state.playing, Ordering::Release);
         emitter.emit(state);
         match next_burst(&rx) {
@@ -427,6 +546,7 @@ fn run(ctx: ServiceCtx, tx: Sender<Msg>, rx: Receiver<Msg>) {
         }
     }
 
+    // Dropping `art_requests` ends the art worker after its current (bounded) fetch.
     watched.unbind();
     if let Ok(token) = session_changed {
         let _ = manager.RemoveCurrentSessionChanged(token);
@@ -438,7 +558,8 @@ fn run(ctx: ServiceCtx, tx: Sender<Msg>, rx: Receiver<Msg>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
 
     #[test]
     fn not_playing_while_the_service_is_not_running() {
@@ -457,34 +578,145 @@ mod tests {
         assert_eq!(serde_json::from_str::<MediaCmd>("\"next\"").unwrap(), MediaCmd::Next);
     }
 
-    #[test]
-    fn no_session_publishes_an_empty_state() {
-        let track = Track { title: "T".into(), artist: "A".into(), art: Some("u".into()) };
-        assert_eq!(media_state(false, &track, true), MediaState::default());
-        assert_eq!(
-            media_state(true, &track, true),
-            MediaState { has_session: true, title: "T".into(), artist: "A".into(), playing: true, art: Some("u".into()) }
-        );
+    /// An async operation that completes at once, later on another thread, or never.
+    struct FakeOp {
+        after: Option<Duration>,
+        result: Result<u32, &'static str>,
+        cancels: AtomicUsize,
+        /// Holds the completion signal of an operation that never completes, so the wait sees a
+        /// silent operation rather than a dropped one.
+        parked: Mutex<Option<SyncSender<()>>>,
+    }
+
+    impl FakeOp {
+        fn new(after: Option<Duration>, result: Result<u32, &'static str>) -> Self {
+            FakeOp { after, result, cancels: AtomicUsize::new(0), parked: Mutex::new(None) }
+        }
+        fn cancels(&self) -> usize {
+            self.cancels.load(Ordering::SeqCst)
+        }
+    }
+
+    impl AsyncOp for FakeOp {
+        type Output = u32;
+        fn on_complete(&self, done: SyncSender<()>) -> anyhow::Result<()> {
+            match self.after {
+                Some(d) if d.is_zero() => {
+                    let _ = done.try_send(());
+                }
+                Some(d) => {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(d);
+                        let _ = done.try_send(());
+                    });
+                }
+                None => *self.parked.lock().unwrap() = Some(done),
+            }
+            Ok(())
+        }
+        fn results(&self) -> anyhow::Result<u32> {
+            self.result.map_err(anyhow::Error::msg)
+        }
+        fn cancel(&self) {
+            self.cancels.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     #[test]
-    fn missing_art_keeps_the_previous_art_only_for_the_same_track() {
-        let prev = Track { title: "T".into(), artist: "A".into(), art: Some("old".into()) };
-        let same = Track { art: None, ..prev.clone() };
-        assert_eq!(keep_art(&prev, same).art.as_deref(), Some("old"));
-        let next = Track { title: "U".into(), artist: "A".into(), art: None };
-        assert_eq!(keep_art(&prev, next).art, None);
-        let new_art = Track { art: Some("new".into()), ..prev.clone() };
-        assert_eq!(keep_art(&prev, new_art).art.as_deref(), Some("new"));
+    fn wait_returns_the_result_of_an_operation_that_completes() {
+        let now = FakeOp::new(Some(Duration::ZERO), Ok(7));
+        assert_eq!(wait(&now, Duration::from_secs(5)).unwrap(), 7);
+        let later = FakeOp::new(Some(Duration::from_millis(30)), Ok(8));
+        assert_eq!(wait(&later, Duration::from_secs(5)).unwrap(), 8);
+        let failed = FakeOp::new(Some(Duration::ZERO), Err("boom"));
+        assert_eq!(wait(&failed, Duration::from_secs(5)).unwrap_err().to_string(), "boom");
+        assert_eq!(now.cancels() + later.cancels() + failed.cancels(), 0);
+    }
+
+    #[test]
+    fn wait_gives_up_on_a_hung_operation_and_cancels_it() {
+        let hung = FakeOp::new(None, Ok(1));
+        let started = Instant::now();
+        let err = wait(&hung, Duration::from_millis(50)).unwrap_err();
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(50) && waited < Duration::from_secs(2), "{waited:?}");
+        assert!(err.to_string().starts_with("no result within 50ms"), "{err}");
+        assert_eq!(hung.cancels(), 1);
+    }
+
+    #[test]
+    fn wait_completes_a_real_winrt_operation() {
+        let stream = InMemoryRandomAccessStream::new().unwrap();
+        let writer = DataWriter::CreateDataWriter(&stream).unwrap();
+        writer.WriteBytes(b"abc").unwrap();
+        assert_eq!(wait(&writer.StoreAsync().unwrap(), Duration::from_secs(5)).unwrap(), 3);
+    }
+
+    fn playing_session() -> Model {
+        let mut m = Model::default();
+        m.session_changed(true);
+        m.playing = true;
+        m
+    }
+
+    #[test]
+    fn title_and_play_state_publish_before_the_art_arrives() {
+        let mut m = playing_session();
+        let generation = m.text_read("T".into(), "A".into());
+        assert_eq!(
+            m.state(),
+            MediaState { has_session: true, title: "T".into(), artist: "A".into(), playing: true, art: None }
+        );
+        m.art_fetched(generation, Some("art-t".into()));
+        assert_eq!(m.state().art.as_deref(), Some("art-t"));
+    }
+
+    #[test]
+    fn a_new_track_never_shows_the_previous_tracks_art() {
+        let mut m = playing_session();
+        let first = m.text_read("T".into(), "A".into());
+        m.art_fetched(first, Some("art-t".into()));
+        let second = m.text_read("U".into(), "A".into());
+        assert_eq!(m.state().art, None);
+        // A late result for the earlier read is dropped.
+        m.art_fetched(first, Some("art-t".into()));
+        assert_eq!(m.state().art, None);
+        m.art_fetched(second, Some("art-u".into()));
+        assert_eq!(m.state().art.as_deref(), Some("art-u"));
+    }
+
+    #[test]
+    fn the_same_track_keeps_its_art_across_re_reads_and_failed_fetches() {
+        let mut m = playing_session();
+        let generation = m.text_read("T".into(), "A".into());
+        m.art_fetched(generation, Some("art-t".into()));
+        let generation = m.text_read("T".into(), "A".into());
+        assert_eq!(m.state().art.as_deref(), Some("art-t"));
+        m.art_fetched(generation, None);
+        assert_eq!(m.state().art.as_deref(), Some("art-t"));
+    }
+
+    #[test]
+    fn no_session_or_a_failed_read_publishes_no_track() {
+        let mut m = playing_session();
+        let generation = m.text_read("T".into(), "A".into());
+        m.read_failed();
+        m.art_fetched(generation, Some("art-t".into()));
+        assert_eq!(m.state(), MediaState { has_session: true, playing: true, ..MediaState::default() });
+        m.session_changed(false);
+        assert_eq!(m.state(), MediaState::default());
     }
 
     #[test]
     fn a_burst_of_messages_is_one_re_read() {
         let (tx, rx) = mpsc::channel();
-        for m in [Msg::Properties, Msg::Properties, Msg::Playback] {
+        for m in [Msg::Properties, Msg::Art(1, None), Msg::Properties, Msg::Playback, Msg::Art(2, Some("a".into()))] {
             tx.send(m).unwrap();
         }
-        assert_eq!(next_burst(&rx), Some(Dirty { session: false, properties: true, playback: true }));
+        assert_eq!(
+            next_burst(&rx),
+            Some(Dirty { session: false, properties: true, playback: true, art: Some((2, Some("a".into()))) })
+        );
         tx.send(Msg::Session).unwrap();
         tx.send(Msg::Stop).unwrap();
         assert_eq!(next_burst(&rx), None);

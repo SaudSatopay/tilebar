@@ -137,7 +137,13 @@ pub fn show_popover(app: AppHandle, widget: String, anchor: AnchorRect) {
 fn show(app: &AppHandle, widget: String, anchor: AnchorRect) -> anyhow::Result<()> {
     let visible = match current().as_ref() {
         Some(c) if c.widget == widget && !c.pending => None,
-        c => Some(c.is_some_and(|c| !c.pending)),
+        Some(c) if c.pending => {
+            // The webview never reported a size for it: a Popover that rendered nothing, threw, or
+            // a webview that isn't running.
+            tracing::warn!("popover: showing {widget} replaces {}, which never reported its size", c.widget);
+            Some(false)
+        }
+        c => Some(c.is_some()),
     };
     let Some(visible) = visible else {
         hide(app);
