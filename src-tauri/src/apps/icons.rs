@@ -81,6 +81,13 @@ pub(crate) fn apps_folder(aumid: &str) -> String {
     format!(r"shell:AppsFolder\{aumid}")
 }
 
+/// Whether `shell:AppsFolder\<aumid>` names an app (a Start-menu entry or a packaged app), so
+/// launching through it works. Initializes COM on the calling thread if needed.
+pub fn apps_folder_resolves(aumid: &str) -> bool {
+    let _com = ComGuard::new();
+    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(apps_folder(aumid)), None) }.is_ok()
+}
+
 fn modified_secs(path: &Path) -> u64 {
     std::fs::metadata(path)
         .and_then(|m| m.modified())
@@ -222,6 +229,18 @@ mod tests {
             None => LaunchTarget::Path(spec),
         };
         println!("icon: {}", icon_png(&target, 32).unwrap().display());
+    }
+
+    /// Extra AUMIDs to report on: `TILEBAR_AUMIDS=a;b cargo test apps_folder -- --ignored --nocapture`
+    #[test]
+    #[ignore = "queries this PC's Start menu; run with --ignored"]
+    fn apps_folder_resolves_registered_apps_only() {
+        assert!(apps_folder_resolves("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+        assert!(apps_folder_resolves("Microsoft.Windows.Explorer"));
+        assert!(!apps_folder_resolves("Tilebar.No.Such.App"));
+        for a in std::env::var("TILEBAR_AUMIDS").unwrap_or_default().split(';').filter(|a| !a.is_empty()) {
+            println!("{a}: {}", apps_folder_resolves(a));
+        }
     }
 
     #[test]
