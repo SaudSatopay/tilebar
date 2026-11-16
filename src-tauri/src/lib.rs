@@ -89,6 +89,7 @@ pub fn run() {
     let paused = Arc::new(AtomicBool::new(false));
 
     let claude = Arc::new(services::claude::ClaudeService::default());
+    let weather = Arc::new(services::weather::WeatherService::default());
     tauri::Builder::default()
         // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
@@ -101,7 +102,8 @@ pub fn run() {
             emit::snapshot,
             shell::set_dock_content_width,
             shell::quit_and_restore,
-            services::claude::refresh_claude
+            services::claude::refresh_claude,
+            services::weather::search_city
         ])
         .setup(move |app| {
             shell::setup(app)?;
@@ -111,7 +113,7 @@ pub fn run() {
                 paused: paused.clone(),
             };
             // Widget services are registered by later tasks.
-            let all: Vec<Arc<dyn services::Service>> = vec![claude.clone()];
+            let all: Vec<Arc<dyn services::Service>> = vec![claude.clone(), weather.clone()];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })

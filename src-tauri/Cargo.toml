@@ -28,7 +28,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Console", "Win32_System_RemoteDesktop", "Win32_System_Power",
     "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Shell_PropertiesSystem",
     "Win32_Devices_FunctionDiscovery", "Win32_Storage_FileSystem",
-    "Win32_System_SystemInformation",
+    "Win32_System_SystemInformation", "Win32_Globalization", "Devices_Geolocation",
     "Media_Control", "Devices_Radios", "System_Power", "Storage_Streams", "Foundation", "Foundation_Collections",
 ] }
 ts-rs = { version = "12", features = ["chrono-impl"] }

@@ -70,3 +70,24 @@
   width: 11px;
   height: 11px;
 }
+
+/* Offline: the last value stays, quieter. */
+.weather[data-dimmed] {
+  opacity: 0.45;
+}
+
+.setCity {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: var(--text-2);
+  text-decoration: underline;
+  text-decoration-color: rgb(255 255 255 / 0.25);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.setCity:hover {
+  color: var(--text-1, #fff);
+}

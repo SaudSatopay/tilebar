@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { City } from './bindings/City';
 
 /** Latest published payload for an event, or null if nothing has been emitted yet. */
 export function snapshot<T>(event: string): Promise<T | null> {
@@ -20,10 +21,16 @@ export function refreshClaude(): Promise<void> {
   return invoke<void>('refresh_claude');
 }
 
+/** Cities matching a name (at most 5), for the Settings city picker. */
+export function searchCity(q: string): Promise<City[]> {
+  return invoke<City[]>('search_city', { q });
+}
+
 /** Typed command wrappers; later tasks add entries here. */
 export const cmd = {
   snapshot,
   setDockContentWidth,
   quitAndRestore,
   refreshClaude,
+  searchCity,
 };

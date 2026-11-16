@@ -1,4 +1,5 @@
 pub mod claude;
+pub mod weather;
 use crate::emit::SnapshotStore;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;

@@ -33,3 +33,14 @@ test('refreshClaude invokes refresh_claude with no args', async () => {
   await cmd.refreshClaude();
   expect(calls).toEqual([['refresh_claude', {}]]);
 });
+
+test('searchCity invokes search_city with the query and returns the cities', async () => {
+  const calls: Array<[string, unknown]> = [];
+  const city = { name: 'Riyadh, Saudi Arabia', lat: 24.7, lon: 46.7 };
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return [city];
+  });
+  expect(await cmd.searchCity('riy')).toEqual([city]);
+  expect(calls).toEqual([['search_city', { q: 'riy' }]]);
+});
