@@ -161,11 +161,18 @@ impl Config {
             tracing::error!("could not back up config.json to {}: {e}", bad.display());
         }
     }
-    /// Atomic save: write `config.json.tmp`, then rename over `config.json`.
+    /// Atomic, durable save: write `config.json.tmp`, flush it to disk, then rename it over
+    /// `config.json`. Without the flush a power cut soon after a save can leave the renamed
+    /// file empty or garbage, and `load` would then set it aside (pins, settings and the saved
+    /// taskbar state lost).
     pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
+        use std::io::Write;
         std::fs::create_dir_all(dir)?;
         let tmp = dir.join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, dir.join("config.json"))?;
         Ok(())
     }
@@ -213,6 +220,22 @@ mod tests {
         c.pinned.push(PinnedApp { id: "a".into(), name: "A".into(), target: LaunchTarget::Aumid("x!y".into()) });
         c.pins_seeded = true;
         c.saved_taskbar = Some(SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false, pid: 4242 });
+        c.save(d.path()).unwrap();
+        assert!(!d.path().join("config.json.tmp").exists());
+        assert_eq!(Config::load(d.path()), c);
+    }
+    #[test]
+    fn save_replaces_an_existing_config_and_leaves_no_tmp_file() {
+        let d = tempdir().unwrap();
+        let mut c = Config::default();
+        c.save(d.path()).unwrap();
+        c.taskbar_mode = TaskbarMode::AutoHide;
+        c.layout = vec!["apps".into()];
+        c.save(d.path()).unwrap();
+        assert!(!d.path().join("config.json.tmp").exists());
+        assert_eq!(Config::load(d.path()), c);
+        // A tmp file left by an interrupted save is simply overwritten.
+        fs::write(d.path().join("config.json.tmp"), "garbage").unwrap();
         c.save(d.path()).unwrap();
         assert!(!d.path().join("config.json.tmp").exists());
         assert_eq!(Config::load(d.path()), c);
