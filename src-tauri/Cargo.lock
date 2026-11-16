@@ -4486,6 +4486,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "windows",
+ "windows-core",
  "windows-future",
 ]
 

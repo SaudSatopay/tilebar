@@ -85,6 +85,20 @@ test('each live tile fetches its own widget snapshot; frontend-only widgets fetc
   );
 });
 
+test('a PC without a battery shows no battery tile once Rust reports present: false', async () => {
+  mockIPC(
+    (cmd, args) =>
+      cmd === 'snapshot' && (args as { event: string }).event === 'widget:battery'
+        ? { present: false, percent: 0, charging: false }
+        : null,
+    { shouldMockEvents: true },
+  );
+  const { container } = render(<Dock layout={['battery']} />);
+  const slot = container.querySelector('[data-widget="battery"]');
+  expect(slot?.querySelector('[data-state="placeholder"]')).not.toBeNull();
+  await waitFor(() => expect(slot).toBeEmptyDOMElement());
+});
+
 test('mock data replaces IPC for every tile', async () => {
   render(
     <Dock layout={['battery']} mockData={{ battery: { present: true, percent: 99, charging: true } }} />,

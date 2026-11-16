@@ -48,6 +48,8 @@
   height: 20px;
   border-radius: 10px;
   background: rgb(255 255 255 / 0.13);
+  /* Pointer drags set the volume; touch panning must not take them over. */
+  touch-action: none;
 }
 
 .fill {

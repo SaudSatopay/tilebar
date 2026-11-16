@@ -1,5 +1,2 @@
-/** Payload of `widget:quick-toggles` — Rust `RadiosState` (Task 11). null = radio absent (pill hidden). */
-export interface RadiosState {
-  wifi: boolean | null;
-  bluetooth: boolean | null;
-}
+/** Payload of `widget:quick-toggles`: the ts-rs binding of Rust `RadiosState`, so the two can't drift. null = radio absent (pill hidden). */
+export type { RadiosState } from '../../lib/bindings/RadiosState';

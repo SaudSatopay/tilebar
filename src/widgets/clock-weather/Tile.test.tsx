@@ -1,5 +1,5 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { freezeMinute } from '../../lib/ticker';
 import { MOCK_NOW, weather } from '../../test/fixtures';
@@ -36,7 +36,7 @@ test('no location: a "Set city" button that opens Settings, no temperature', () 
   render(<Tile data={{ status: 'no_location', temp: null, unit: 'c', code: null, is_day: true }} />);
   expect(screen.queryByText(/°/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Set city' }));
-  expect(calls).toEqual(['open_settings']);
+  expect(calls).toEqual(['open_settings_window']);
   clearMocks();
 });
 
@@ -50,11 +50,43 @@ test('offline keeps the last value, dimmed', () => {
 test('offline with no value yet shows nothing', () => {
   render(<Tile data={{ status: 'offline', temp: null, unit: 'c', code: null, is_day: true }} />);
   expect(screen.queryByText(/°/)).toBeNull();
-  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Set city' })).toBeNull();
 });
 
 test('ok is not dimmed and has no Set city button', () => {
   const { container } = render(<Tile data={weather} />);
   expect(container.querySelector('[data-dimmed]')).toBeNull();
-  expect(screen.queryByRole('button')).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Set city' })).toBeNull();
+});
+
+test('clicking the clock opens the notification center', async () => {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return null;
+  });
+  render(<Tile data={weather} />);
+  fireEvent.click(screen.getByRole('button', { name: /Notification center/ }));
+  await waitFor(() => expect(calls).toEqual([['notification_center', {}]]));
+  clearMocks();
+});
+
+test('"Set city" opens Settings only, not the notification center behind it', () => {
+  const calls: string[] = [];
+  mockIPC((name) => {
+    calls.push(name);
+    return null;
+  });
+  render(<Tile data={{ status: 'no_location', temp: null, unit: 'c', code: null, is_day: true }} />);
+  const setCity = screen.getByRole('button', { name: 'Set city' });
+  fireEvent.click(setCity);
+  fireEvent.keyDown(setCity, { key: 'Enter' });
+  fireEvent.keyDown(setCity, { key: ' ' });
+  expect(calls).toEqual(['open_settings_window']);
+  // The tile body still opens the notification center, by click and by keyboard.
+  const tile = screen.getByRole('button', { name: /Notification center/ });
+  fireEvent.click(tile);
+  fireEvent.keyDown(tile, { key: 'Enter' });
+  expect(calls).toEqual(['open_settings_window', 'notification_center', 'notification_center']);
+  clearMocks();
 });

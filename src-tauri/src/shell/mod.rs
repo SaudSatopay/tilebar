@@ -6,6 +6,8 @@ pub mod dock_window;
 pub mod fullscreen;
 pub mod geometry;
 pub mod idle;
+pub mod keys;
+pub mod ms_settings;
 pub mod msgwindow;
 pub mod taskbar;
 pub mod watchdog;

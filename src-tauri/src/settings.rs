@@ -231,7 +231,7 @@ pub fn init_launch_at_login(app: &AppHandle) {
 
 /// Shows the Settings window, creating it on first use.
 #[tauri::command]
-pub async fn open_settings(app: AppHandle) -> Result<(), String> {
+pub async fn open_settings_window(app: AppHandle) -> Result<(), String> {
     show_settings(&app).map_err(|e| e.to_string())
 }
 

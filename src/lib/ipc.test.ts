@@ -69,3 +69,25 @@ test('searchCity invokes search_city with the query and returns the cities', asy
   expect(await cmd.searchCity('riy')).toEqual([city]);
   expect(calls).toEqual([['search_city', { q: 'riy' }]]);
 });
+
+test('openSettingsWindow invokes open_settings_window with no args', async () => {
+  expect(await recorded(() => cmd.openSettingsWindow())).toEqual([['open_settings_window', {}]]);
+});
+
+test('battery and audio commands invoke Rust with snake_case names and their args', async () => {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return null;
+  });
+  await cmd.openSettings('ms-settings:batterysaver');
+  await cmd.setVolume(0.5);
+  await cmd.toggleMute();
+  await cmd.nudgeVolume(-0.02);
+  expect(calls).toEqual([
+    ['open_settings', { uri: 'ms-settings:batterysaver' }],
+    ['set_volume', { level: 0.5 }],
+    ['toggle_mute', {}],
+    ['nudge_volume', { delta: -0.02 }],
+  ]);
+});

@@ -119,8 +119,14 @@ pub fn run() {
             services::weather::search_city,
             settings::get_settings,
             settings::update_settings,
-            settings::open_settings,
-            settings::show_dock_menu
+            settings::open_settings_window,
+            settings::show_dock_menu,
+            shell::ms_settings::open_settings,
+            services::audio::set_volume,
+            services::audio::toggle_mute,
+            services::audio::nudge_volume,
+            services::radios::set_radio,
+            shell::keys::notification_center
         ])
         .setup(move |app| {
             shell::setup(app)?;
@@ -141,6 +147,9 @@ pub fn run() {
                 claude.clone(),
                 weather.clone(),
                 Arc::new(services::media::MediaService::default()),
+                Arc::new(services::battery::BatteryService::default()),
+                Arc::new(services::audio::AudioService),
+                Arc::new(services::radios::RadiosService),
             ];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())

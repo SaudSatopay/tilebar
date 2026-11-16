@@ -1,5 +1,8 @@
+pub mod audio;
+pub mod battery;
 pub mod claude;
 pub mod media;
+pub mod radios;
 pub mod weather;
 
 use crate::emit::SnapshotStore;
