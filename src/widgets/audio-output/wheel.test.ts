@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { wheelSteps } from './wheel';
+import { wheelSteps, wheelUnits } from './wheel';
 
 /** Feeds deltas through the accumulator; returns the steps of each event and the final remainder. */
 function run(deltas: number[]) {
@@ -43,4 +43,23 @@ test('changing direction discards the leftover from the other direction', () => 
 
 test('a zero delta (horizontal scroll) changes nothing', () => {
   expect(run([60, 0, 40])).toEqual({ steps: [0, 0, 1], acc: 0 });
+});
+
+test('a mouse notch is 100 units whatever the "lines per notch" setting', () => {
+  // WebView2's deltaY scales with the Windows setting (100 px per notch at 3 lines, 333 at 10);
+  // wheelDeltaY is the raw Win32 delta, 120 per notch.
+  expect(wheelUnits(333.33, -120)).toBe(100);
+  expect(wheelUnits(-333.33, 120)).toBe(-100);
+  expect(wheelUnits(100, -120)).toBe(100);
+  expect(wheelUnits(-666.67, 240)).toBe(-200);
+});
+
+test('a touchpad fraction of a notch scales the same way', () => {
+  expect(wheelUnits(41.67, -15)).toBe(12.5);
+});
+
+test('without a wheelDeltaY the deltaY is used as it is', () => {
+  expect(wheelUnits(100, undefined)).toBe(100);
+  expect(wheelUnits(-12, 0)).toBe(-12);
+  expect(wheelUnits(0, 0)).toBe(0);
 });

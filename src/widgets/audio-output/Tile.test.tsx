@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { audioOutput } from '../../test/fixtures';
@@ -91,6 +91,16 @@ test('a touchpad swipe of small deltas steps once per 100 units, not once per ev
   for (let i = 0; i < 25; i++) fireEvent.wheel(tile, { deltaY: -12 });
   await waitFor(() => expect(calls).toHaveLength(3));
   expect(calls).toEqual(Array(3).fill(['nudge_volume', { delta: 0.02 }]));
+});
+
+test('one mouse notch is 2% also when Windows scrolls 10 lines per notch', async () => {
+  render(<Tile data={audioOutput} />);
+  const tile = screen.getByText('Speakers');
+  // What WebView2 reports for one notch down at "10 lines per notch" (seen live on this PC).
+  const notch = createEvent.wheel(tile, { deltaY: 333.33 });
+  Object.defineProperty(notch, 'wheelDeltaY', { value: -120 });
+  fireEvent(tile, notch);
+  await waitFor(() => expect(calls).toEqual([['nudge_volume', { delta: -0.02 }]]));
 });
 
 test('dragging the slider sets the volume at most once per animation frame', async () => {

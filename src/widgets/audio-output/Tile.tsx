@@ -12,7 +12,7 @@ import { cmd } from '../../lib/ipc';
 import t from '../tile.module.css';
 import s from './Tile.module.css';
 import type { AudioState } from './types';
-import { wheelSteps } from './wheel';
+import { wheelSteps, wheelUnits } from './wheel';
 
 /** One wheel step (a mouse notch, or 100 units of touchpad scrolling) and arrow keys: ±2% (spec §2). */
 const STEP = 0.02;
@@ -144,7 +144,8 @@ function LiveAudio({ data }: { data: AudioState }) {
     e.preventDefault();
   };
   const onWheel = (e: WheelEvent<HTMLDivElement>) => {
-    const { acc, steps } = wheelSteps(wheelAcc.current, e.deltaY);
+    const { wheelDeltaY } = e.nativeEvent as globalThis.WheelEvent & { wheelDeltaY?: number };
+    const { acc, steps } = wheelSteps(wheelAcc.current, wheelUnits(e.deltaY, wheelDeltaY));
     wheelAcc.current = acc;
     // Scrolling up (negative deltaY) turns the volume up.
     if (steps !== 0) nudge(-steps * STEP);
