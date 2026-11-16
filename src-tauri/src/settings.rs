@@ -250,26 +250,38 @@ fn focus_settings(w: &WebviewWindow) -> tauri::Result<()> {
     w.set_focus()
 }
 
+/// Held while finding or building the Settings window ([`find_or_build`]).
+static OPENING: Mutex<()> = Mutex::new(());
+
+/// `find()`, else `build()`, one caller at a time, so concurrent callers share one result. Tauri
+/// checks a new window's label only against windows already registered, and registers one only
+/// once it is built: unserialized, concurrent opens each built a window of their own.
+fn find_or_build<W, E>(lock: &Mutex<()>, find: impl Fn() -> Option<W>, build: impl FnOnce() -> Result<W, E>) -> Result<W, E> {
+    let _one_at_a_time = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match find() {
+        Some(w) => Ok(w),
+        None => build(),
+    }
+}
+
+/// Shows and focuses the Settings window, creating it on first use. Never call it from the main
+/// thread: building waits on the main thread while holding [`OPENING`].
 fn show_settings(app: &AppHandle) -> tauri::Result<()> {
-    if let Some(w) = app.get_webview_window(SETTINGS_LABEL) {
-        return focus_settings(&w);
-    }
-    let built = WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
-        .title(format!("{} Settings", config::APP_NAME))
-        .inner_size(420.0, 360.0)
-        .resizable(false)
-        .maximizable(false)
-        .build();
-    match built {
-        // Opened from the dock menu, the foreground may already be back with the previous app
-        // (the menu hands it back), and a plain show then opens the window behind it.
-        Ok(w) => focus_settings(&w),
-        // A concurrent open created it between our check and build (duplicate label): focus theirs.
-        Err(e) => match app.get_webview_window(SETTINGS_LABEL) {
-            Some(w) => focus_settings(&w),
-            None => Err(e),
+    let w = find_or_build(
+        &OPENING,
+        || app.get_webview_window(SETTINGS_LABEL),
+        || {
+            WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
+                .title(format!("{} Settings", config::APP_NAME))
+                .inner_size(420.0, 360.0)
+                .resizable(false)
+                .maximizable(false)
+                .build()
         },
-    }
+    )?;
+    // Focus also a window just built: opened from the dock menu, the foreground may already be
+    // back with the previous app (the menu hands it back), and a plain show opens it behind that.
+    focus_settings(&w)
 }
 
 /// The dock's right-click menu (outside tiles that own a menu): a native popup. Returns once the
@@ -384,6 +396,34 @@ mod tests {
     }
     fn oslo() -> City {
         City { name: "Oslo".into(), lat: 59.9, lon: 10.7 }
+    }
+
+    #[test]
+    fn concurrent_opens_build_one_window() {
+        // Tauri registers a window's label only once it is built, so concurrent opens (a
+        // double-clicked "Set city") each built a Settings window: three of them, seen live.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let lock = Mutex::new(());
+        let registry: Mutex<Option<u32>> = Mutex::new(None);
+        let builds = AtomicU32::new(0);
+        let results: Vec<Result<u32, ()>> = std::thread::scope(|s| {
+            let open = || {
+                find_or_build(
+                    &lock,
+                    || *registry.lock().unwrap(),
+                    || {
+                        let id = 100 + builds.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        *registry.lock().unwrap() = Some(id);
+                        Ok(id)
+                    },
+                )
+            };
+            let handles: Vec<_> = (0..4).map(|_| s.spawn(open)).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "one build, the others find it");
+        assert_eq!(results, vec![Ok(100); 4]);
     }
 
     #[test]
