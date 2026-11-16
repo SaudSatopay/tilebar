@@ -10,6 +10,7 @@
 //!
 //! Unlike the dock, the popover is a normal focusable window: Tauri's `show()` / `hide()` /
 //! `set_focus()` are right here, and holding focus is what lets it close on an outside click.
+//! Like the dock it is a tool window, kept out of Alt+Tab by a subclass ([`popover_exstyle`]).
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -18,9 +19,13 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 use ts_rs::TS;
-use windows::Win32::Foundation::POINT;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCDESTROY, WM_STYLECHANGING,
+};
 
 use crate::apps;
 use crate::emit::SnapshotStore;
@@ -30,6 +35,8 @@ use crate::shell::dock_window;
 use crate::shell::geometry::Rect;
 
 const LABEL: &str = "popover";
+/// The popover's subclass id; arbitrary, unique per subclass proc (the dock's is 0x7442).
+const SUBCLASS_ID: usize = 0x7443;
 const SHOW_EVENT: &str = "popover:show";
 /// Gap between the tile and the popover, also its minimum margin from the work-area edges (DIPs).
 const GAP_DIP: f64 = 8.0;
@@ -107,6 +114,61 @@ pub fn closed_by_this_click(last_blur: Option<(&str, Duration)>, widget: &str) -
     matches!(last_blur, Some((w, ago)) if w == widget && ago <= BLUR_TOGGLE_WINDOW)
 }
 
+/// The popover's extended style: tao's, with the dock's Alt+Tab bits
+/// ([`dock_window::dock_exstyle`]): `WS_EX_TOOLWINDOW` on, `WS_EX_APPWINDOW` off (tao sets it
+/// despite `skipTaskbar`). No `WS_EX_NOACTIVATE`: a tool window still activates and takes focus,
+/// which blur-to-close needs.
+pub fn popover_exstyle(ex: u32) -> u32 {
+    dock_window::dock_exstyle(ex)
+}
+
+/// Subclasses the popover and applies [`popover_exstyle`] now; the subclass re-applies it
+/// whenever tao rewrites `GWL_EXSTYLE` (it does on every `show()` / `hide()`). Call on the main
+/// thread, which owns the window.
+fn keep_out_of_alt_tab(popover: &WebviewWindow) -> tauri::Result<()> {
+    let hwnd = popover.hwnd()?;
+    unsafe {
+        if !SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0).as_bool() {
+            tracing::error!("popover: SetWindowSubclass failed; it may show in Alt+Tab");
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, popover_exstyle(ex) as isize);
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+        );
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match msg {
+        WM_STYLECHANGING if wp.0 as i32 == GWL_EXSTYLE.0 => {
+            // SAFETY: for WM_STYLECHANGING, lParam points to a STYLESTRUCT the system owns.
+            if let Some(styles) = unsafe { (lp.0 as *mut STYLESTRUCT).as_mut() } {
+                styles.styleNew = popover_exstyle(styles.styleNew);
+            }
+        }
+        WM_NCDESTROY => {
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID) };
+        }
+        _ => {}
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wp, lp) }
+}
+
 /// Logical size to whole physical px, rounded up so the content never clips.
 fn physical_size(width: f64, height: f64, scale: f64) -> (i32, i32) {
     ((width * scale).ceil() as i32, (height * scale).ceil() as i32)
@@ -131,6 +193,8 @@ fn window(app: &AppHandle) -> anyhow::Result<WebviewWindow> {
 ///
 /// A press on the dock is a focus loss too ([`BLUR_TOGGLE_WINDOW`]); it is remembered so the
 /// tile's click that follows doesn't reopen the popover.
+///
+/// Runs on the main thread (Tauri's setup), so it also installs [`keep_out_of_alt_tab`].
 pub fn setup(app: &App) {
     let popover = match window(app.handle()) {
         Ok(w) => w,
@@ -139,6 +203,9 @@ pub fn setup(app: &App) {
             return;
         }
     };
+    if let Err(e) = keep_out_of_alt_tab(&popover) {
+        tracing::error!("popover: no HWND to keep out of Alt+Tab: {e}");
+    }
     let handle = app.handle().clone();
     popover.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
@@ -300,6 +367,19 @@ mod tests {
         let a = AnchorRect { x: 400.0, y: 3.0, width: 54.0, height: 54.0 };
         assert_eq!(anchor_to_screen(a, (460, 1014), 1.0), Rect { left: 860, top: 1017, right: 914, bottom: 1071 });
         assert_eq!(anchor_to_screen(a, (210, 981), 1.5), Rect { left: 810, top: 986, right: 891, bottom: 1067 });
+    }
+    #[test]
+    fn the_popover_stays_out_of_alt_tab_but_can_take_focus() {
+        use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST};
+        // Task L 12.12: tao gave the popover 0x00040118 (WS_EX_APPWINDOW, no tool window, no
+        // owner), so Windows listed it in Alt+Tab while it was open.
+        let tao = 0x0004_0118;
+        let ex = popover_exstyle(tao);
+        assert_ne!(ex & WS_EX_TOOLWINDOW.0, 0, "a tool window is never in Alt+Tab");
+        assert_eq!(ex & WS_EX_APPWINDOW.0, 0, "WS_EX_APPWINDOW would put it back");
+        assert_eq!(ex & WS_EX_NOACTIVATE.0, 0, "it takes focus, to close on blur");
+        assert_ne!(ex & WS_EX_TOPMOST.0, 0, "tao's other bits stay");
+        assert_eq!(popover_exstyle(ex), ex);
     }
     #[test]
     fn a_click_right_after_its_own_press_hid_the_popover_closes_it() {
