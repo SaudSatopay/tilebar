@@ -63,6 +63,12 @@ pub trait Effects {
     fn set_autostart(&self, enabled: bool) -> anyhow::Result<()>;
 }
 
+/// `label` as native menu text, shown as written: Win32 menus take a single `&` as the mnemonic
+/// marker, so a literal one is doubled.
+pub fn menu_text(label: &str) -> String {
+    label.replace('&', "&&")
+}
+
 /// Whether the first successful run should switch launch-at-login on: only until it has
 /// been done once, so a user who turns it off stays off.
 pub fn should_init_launch_at_login(initialized: bool) -> bool {
@@ -280,9 +286,9 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
 pub fn show_dock_menu(window: WebviewWindow) -> Result<(), String> {
     let app = window.app_handle();
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
-        let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, None::<&str>)?;
+        let settings = MenuItem::with_id(app, MENU_SETTINGS, menu_text("Settings…"), true, None::<&str>)?;
         let sep = PredefinedMenuItem::separator(app)?;
-        let quit = MenuItem::with_id(app, MENU_QUIT, "Restore taskbar & quit", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, MENU_QUIT, menu_text("Restore taskbar & quit"), true, None::<&str>)?;
         Menu::with_items(app, &[&settings, &sep, &quit])
     };
     let menu = build().map_err(|e| e.to_string())?;
@@ -378,6 +384,14 @@ mod tests {
     }
     fn oslo() -> City {
         City { name: "Oslo".into(), lat: 59.9, lon: 10.7 }
+    }
+
+    #[test]
+    fn menu_labels_show_a_literal_ampersand() {
+        // Win32 menus read a single `&` as the mnemonic marker: "taskbar & quit" showed as
+        // "taskbar  quit" with an underlined space.
+        assert_eq!(menu_text("Restore taskbar & quit"), "Restore taskbar && quit");
+        assert_eq!(menu_text("Settings…"), "Settings…");
     }
 
     #[test]
