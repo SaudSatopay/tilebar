@@ -1,0 +1,257 @@
+//! The popover window: one pre-created, hidden, focusable window reused for every widget popover
+//! (spec §5.1).
+//!
+//! A tile asks for it with [`show_popover`]; Rust works out where it goes (centered above the
+//! tile, inside the work area) and tells the popover webview which widget to render
+//! (`popover:show`). The webview then reports its content size ([`set_popover_content_size`]);
+//! Rust sizes the window to it, re-anchors it, and shows + focuses it on the first report, so the
+//! popover never flashes stale or mis-sized content. It hides on focus loss, on Esc (frontend), on
+//! a second click on the same tile, or on [`hide_popover`].
+//!
+//! Unlike the dock, the popover is a normal focusable window: Tauri's `show()` / `hide()` /
+//! `set_focus()` are right here, and holding focus is what lets it close on an outside click.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+use tauri::{App, AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
+use ts_rs::TS;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+
+use crate::emit::SnapshotStore;
+use crate::shell::geometry::Rect;
+
+const LABEL: &str = "popover";
+const SHOW_EVENT: &str = "popover:show";
+/// Gap between the tile and the popover, also its minimum margin from the work-area edges (DIPs).
+const GAP_DIP: f64 = 8.0;
+
+/// A tile's rect in dock-window logical (CSS) px, as `getBoundingClientRect()` reports it.
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq, TS)]
+#[ts(export)]
+pub struct AnchorRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Payload of `popover:show`: the widget whose `Popover` the popover window renders.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct PopoverShow {
+    pub widget: String,
+}
+
+/// The popover's current widget and placement inputs; `None` while hidden.
+struct Current {
+    widget: String,
+    /// The tile, in screen px.
+    anchor: Rect,
+    /// Work area of the tile's monitor.
+    work: Rect,
+    scale: f64,
+    /// Waiting for the webview's first content size before showing.
+    pending: bool,
+}
+
+static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
+
+/// Never held across a Tauri or Win32 call: focus changes run window-event handlers that lock it.
+fn current() -> MutexGuard<'static, Option<Current>> {
+    CURRENT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Top-left corner (screen px) for a `size` popover: centered above `anchor_screen` with `gap`
+/// between them, kept `gap` inside `monitor`'s left, right and top edges and inside its bottom.
+/// A popover wider (taller) than the space pins to the left (top) margin.
+pub fn popover_position(anchor_screen: Rect, size: (i32, i32), monitor: Rect, gap: i32) -> (i32, i32) {
+    let (w, h) = size;
+    let center = anchor_screen.left + anchor_screen.width() / 2;
+    let x = (center - w / 2).min(monitor.right - gap - w).max(monitor.left + gap);
+    let y = (anchor_screen.top - gap - h).min(monitor.bottom - h).max(monitor.top + gap);
+    (x, y)
+}
+
+/// `anchor` (dock-window logical px) in screen px, for a dock client area at physical `origin`.
+pub fn anchor_to_screen(anchor: AnchorRect, origin: (i32, i32), scale: f64) -> Rect {
+    let px = |v: f64| (v * scale).round() as i32;
+    Rect {
+        left: origin.0 + px(anchor.x),
+        top: origin.1 + px(anchor.y),
+        right: origin.0 + px(anchor.x + anchor.width),
+        bottom: origin.1 + px(anchor.y + anchor.height),
+    }
+}
+
+/// Logical size to whole physical px, rounded up so the content never clips.
+fn physical_size(width: f64, height: f64, scale: f64) -> (i32, i32) {
+    ((width * scale).ceil() as i32, (height * scale).ceil() as i32)
+}
+
+/// Work area of the monitor nearest to `p`.
+fn work_area_at(p: (i32, i32)) -> Option<Rect> {
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: p.0, y: p.1 }, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(mon, &mut mi).as_bool().then(|| mi.rcWork.into())
+    }
+}
+
+fn window(app: &AppHandle) -> anyhow::Result<WebviewWindow> {
+    app.get_webview_window(LABEL).context("popover window missing")
+}
+
+/// Hides the popover when it loses focus (an outside click, Alt+Tab, another app opening).
+/// Tauri synthesizes `Focused` from the WebView2 controller's focus, so focus moving into the
+/// popover's own webview doesn't count as a loss. Without the window the dock runs on, popover-less.
+pub fn setup(app: &App) {
+    let popover = match window(app.handle()) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!("{e:#}");
+            return;
+        }
+    };
+    let handle = app.handle().clone();
+    popover.on_window_event(move |event| {
+        if let WindowEvent::Focused(false) = event {
+            hide(&handle);
+        }
+    });
+}
+
+/// Opens the popover for `widget` above `anchor` (the tile, in dock-window logical px), or hides
+/// it when it is already showing that widget (a second click on the tile closes it). While a
+/// different widget's popover is visible it stays up and re-anchors on the next size report.
+#[tauri::command]
+pub fn show_popover(app: AppHandle, widget: String, anchor: AnchorRect) {
+    if let Err(e) = show(&app, widget, anchor) {
+        tracing::warn!("show_popover: {e:#}");
+    }
+}
+
+fn show(app: &AppHandle, widget: String, anchor: AnchorRect) -> anyhow::Result<()> {
+    let visible = match current().as_ref() {
+        Some(c) if c.widget == widget && !c.pending => None,
+        c => Some(c.is_some_and(|c| !c.pending)),
+    };
+    let Some(visible) = visible else {
+        hide(app);
+        return Ok(());
+    };
+    let dock = app.get_webview_window("dock").context("dock window missing")?;
+    let origin = dock.inner_position()?;
+    let scale = dock.scale_factor()?;
+    let anchor = anchor_to_screen(anchor, (origin.x, origin.y), scale);
+    let center = (anchor.left + anchor.width() / 2, anchor.top + anchor.height() / 2);
+    let work = work_area_at(center).context("no monitor at the anchor")?;
+    *current() = Some(Current { widget: widget.clone(), anchor, work, scale, pending: !visible });
+
+    let payload = PopoverShow { widget };
+    // The snapshot covers a popover webview that (re)loads after this emit.
+    app.state::<SnapshotStore>().set(SHOW_EVENT, serde_json::to_value(&payload)?);
+    app.emit_to(LABEL, SHOW_EVENT, &payload)?;
+    Ok(())
+}
+
+/// The popover's rendered content size for `widget`, in CSS px. Sizes the window to it, centered
+/// above the anchor, and shows + focuses it if it was waiting for this. Reports for a widget the
+/// popover isn't showing (stale, or after a hide) are ignored.
+#[tauri::command]
+pub fn set_popover_content_size(app: AppHandle, widget: String, width: f64, height: f64) {
+    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+        tracing::warn!("set_popover_content_size: ignoring {width}x{height}");
+        return;
+    }
+    let (rect, first) = {
+        let mut cur = current();
+        let Some(c) = cur.as_mut().filter(|c| c.widget == widget) else { return };
+        let size = physical_size(width, height, c.scale);
+        let gap = (GAP_DIP * c.scale).round() as i32;
+        let (x, y) = popover_position(c.anchor, size, c.work, gap);
+        let first = std::mem::replace(&mut c.pending, false);
+        (Rect { left: x, top: y, right: x + size.0, bottom: y + size.1 }, first)
+    };
+    let Ok(popover) = window(&app) else { return };
+    match popover.hwnd() {
+        // One call for position and size, so the window never shows at one without the other.
+        Ok(hwnd) => {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            if let Err(e) = unsafe { SetWindowPos(hwnd, None, rect.left, rect.top, rect.width(), rect.height(), flags) } {
+                tracing::warn!("popover: SetWindowPos({rect:?}) failed: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("popover: no HWND: {e}"),
+    }
+    if first {
+        if let Err(e) = popover.show().and_then(|()| popover.set_focus()) {
+            tracing::warn!("popover: show failed: {e}");
+        }
+    }
+}
+
+/// Hides the popover. A no-op when it is already hidden.
+#[tauri::command]
+pub fn hide_popover(app: AppHandle) {
+    hide(&app);
+}
+
+fn hide(app: &AppHandle) {
+    if current().take().is_none() {
+        return;
+    }
+    if let Ok(popover) = window(app) {
+        if let Err(e) = popover.hide() {
+            tracing::warn!("popover: hide failed: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FHD: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
+    fn anchor(left: i32, right: i32) -> Rect {
+        Rect { left, top: 1014, right, bottom: 1062 }
+    }
+
+    #[test]
+    fn centered_above_the_anchor() {
+        assert_eq!(popover_position(anchor(900, 952), (320, 200), FHD, 8), (766, 806));
+    }
+    #[test]
+    fn clamped_to_the_left_edge_plus_gap() {
+        assert_eq!(popover_position(anchor(100, 152), (320, 200), FHD, 8), (8, 806));
+    }
+    #[test]
+    fn clamped_to_the_right_edge_minus_gap() {
+        assert_eq!(popover_position(anchor(1880, 1910), (320, 200), FHD, 8), (1592, 806));
+    }
+    #[test]
+    fn too_tall_for_the_space_above_pins_to_the_top_margin() {
+        assert_eq!(popover_position(anchor(900, 952), (320, 1100), FHD, 8).1, 8);
+    }
+    #[test]
+    fn stays_inside_the_work_area_bottom() {
+        // A work area that ends above the anchor (the AppBar band): the popover never dips into it.
+        let work = Rect { bottom: 1000, ..FHD };
+        assert_eq!(popover_position(anchor(900, 952), (320, 200), work, 8), (766, 800));
+    }
+
+    #[test]
+    fn anchor_converts_logical_to_screen_px() {
+        let a = AnchorRect { x: 400.0, y: 3.0, width: 54.0, height: 54.0 };
+        assert_eq!(anchor_to_screen(a, (460, 1014), 1.0), Rect { left: 860, top: 1017, right: 914, bottom: 1071 });
+        assert_eq!(anchor_to_screen(a, (210, 981), 1.5), Rect { left: 810, top: 986, right: 891, bottom: 1067 });
+    }
+    #[test]
+    fn content_size_rounds_up_to_whole_pixels() {
+        assert_eq!(physical_size(300.0, 112.4, 1.0), (300, 113));
+        assert_eq!(physical_size(300.0, 112.0, 1.5), (450, 168));
+    }
+}

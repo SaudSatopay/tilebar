@@ -1,9 +1,3 @@
-/** Payload of `widget:now-playing` — Rust `MediaState` (Task 12 replaces this with its ts-rs binding). */
-export interface MediaState {
-  has_session: boolean;
-  title: string;
-  artist: string;
-  playing: boolean;
-  /** Cover art URL (`http://dockimg.localhost/art/<hash>.png`), or null. */
-  art: string | null;
-}
+/** Payloads and commands of the now-playing widget: the ts-rs bindings of Rust `services::media`. */
+export type { MediaCmd } from '../../lib/bindings/MediaCmd';
+export type { MediaState } from '../../lib/bindings/MediaState';

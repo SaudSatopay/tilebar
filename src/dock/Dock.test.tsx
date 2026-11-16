@@ -1,6 +1,7 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { battery, nowPlaying } from '../test/fixtures';
 import { DEFAULT_LAYOUT } from '../widgets/registry';
 import { Dock } from './Dock';
 
@@ -91,4 +92,34 @@ test('mock data replaces IPC for every tile', async () => {
   expect(screen.getByText('99')).toBeInTheDocument();
   await waitFor(() => expect(calls.some(([c]) => c === 'set_dock_content_width')).toBe(true));
   expect(calls.some(([c]) => c === 'snapshot')).toBe(false);
+});
+
+const tile = (root: HTMLElement, id: string) =>
+  root.querySelector(`[data-widget="${id}"]`)!.firstElementChild as HTMLElement;
+const mock = { battery, 'now-playing': nowPlaying };
+
+test('clicking a tile whose widget has a popover opens it above that tile', () => {
+  const { container } = render(<Dock layout={['battery', 'now-playing']} mockData={mock} />);
+  const np = tile(container, 'now-playing');
+  vi.spyOn(np, 'getBoundingClientRect').mockReturnValue({
+    x: 70, y: 3, left: 70, top: 3, right: 124, bottom: 57, width: 54, height: 54, toJSON: () => ({}),
+  } as DOMRect);
+  fireEvent.click(np);
+  expect(calls.filter(([c]) => c === 'show_popover')).toEqual([
+    ['show_popover', { widget: 'now-playing', anchor: { x: 70, y: 3, width: 54, height: 54 } }],
+  ]);
+});
+
+test('a tile without a popover opens none', () => {
+  const { container } = render(<Dock layout={['battery', 'now-playing']} mockData={mock} />);
+  fireEvent.click(tile(container, 'battery'));
+  expect(calls.filter(([c]) => c === 'show_popover')).toEqual([]);
+});
+
+test('pressing anywhere on the dock but a popover tile closes the popover', () => {
+  const { container } = render(<Dock layout={['battery', 'now-playing']} mockData={mock} />);
+  fireEvent.pointerDown(tile(container, 'now-playing'));
+  expect(calls.filter(([c]) => c === 'hide_popover')).toEqual([]);
+  fireEvent.pointerDown(tile(container, 'battery'));
+  expect(calls.filter(([c]) => c === 'hide_popover')).toEqual([['hide_popover', {}]]);
 });

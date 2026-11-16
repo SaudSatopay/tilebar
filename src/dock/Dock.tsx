@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
 import { cmd } from '../lib/ipc';
 import { useWidgetState } from '../lib/useWidgetState';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
@@ -34,7 +34,7 @@ export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
   const defs = layout.map((id) => registry[id]).filter((d): d is WidgetDef => d !== undefined);
 
   return (
-    <div ref={ref} className={styles.dock}>
+    <div ref={ref} className={styles.dock} onPointerDown={closePopoverUnlessOnPopoverTile}>
       {defs.map((def) => (
         <TileSlot key={def.id} def={def} mockData={mockData} />
       ))}
@@ -42,10 +42,35 @@ export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
   );
 }
 
-/** One tile. `display: contents`, so a tile that renders nothing leaves no gap. */
+/**
+ * The dock never takes focus, so pressing it doesn't blur (close) the popover: close it here,
+ * except on a popover tile, whose click opens, switches or toggles the popover itself.
+ */
+function closePopoverUnlessOnPopoverTile(e: ReactPointerEvent) {
+  if ((e.target as Element).closest('[data-popover]')) return;
+  cmd.hidePopover().catch((err) => console.warn('hide_popover failed', err));
+}
+
+/** Opens `def`'s popover above the tile (the slot's rendered element). */
+function openPopover(def: WidgetDef, slot: HTMLElement) {
+  const r = (slot.firstElementChild ?? slot).getBoundingClientRect();
+  const anchor = { x: r.left, y: r.top, width: r.width, height: r.height };
+  cmd.showPopover(def.id, anchor).catch((err) => console.warn('show_popover failed', err));
+}
+
+/**
+ * One tile. `display: contents`, so a tile that renders nothing leaves no gap. A widget with a
+ * Popover opens it on click.
+ */
 function TileSlot({ def, mockData }: { def: WidgetDef; mockData?: Record<string, unknown> }) {
+  const popover = def.Popover !== undefined;
   return (
-    <div className={styles.slot} data-widget={def.id}>
+    <div
+      className={styles.slot}
+      data-widget={def.id}
+      data-popover={popover ? '' : undefined}
+      onClick={popover ? (e) => openPopover(def, e.currentTarget) : undefined}
+    >
       {mockData ? (
         <def.Tile data={mockData[def.id]} />
       ) : def.event ? (

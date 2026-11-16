@@ -1,5 +1,7 @@
 mod config;
+mod dockimg;
 mod emit;
+mod popover;
 mod services;
 mod shell;
 
@@ -95,20 +97,26 @@ pub fn run() {
         .manage(snapshots.clone())
         .manage(services::Paused(paused.clone()))
         .manage(Mutex::new(cfg.clone()))
+        .register_asynchronous_uri_scheme_protocol(dockimg::SCHEME, dockimg::handle)
         .invoke_handler(tauri::generate_handler![
             emit::snapshot,
             shell::set_dock_content_width,
-            shell::quit_and_restore
+            shell::quit_and_restore,
+            popover::show_popover,
+            popover::hide_popover,
+            popover::set_popover_content_size,
+            services::media::media_command
         ])
         .setup(move |app| {
             shell::setup(app)?;
+            popover::setup(app);
             let ctx = services::ServiceCtx {
                 app: app.handle().clone(),
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),
                 paused: paused.clone(),
             };
             // Widget services are registered by later tasks.
-            let all: Vec<Arc<dyn services::Service>> = Vec::new();
+            let all: Vec<Arc<dyn services::Service>> = vec![Arc::new(services::media::MediaService::default())];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })

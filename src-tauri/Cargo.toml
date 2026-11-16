@@ -29,6 +29,7 @@ windows = { version = "0.62", features = [
     "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Shell_PropertiesSystem",
     "Win32_Devices_FunctionDiscovery", "Win32_Storage_FileSystem",
     "Media_Control", "Devices_Radios", "System_Power", "Storage_Streams", "Foundation", "Foundation_Collections",
+    "Graphics_Imaging",
 ] }
 ts-rs = { version = "12", features = ["chrono-impl"] }
 rusqlite = { version = "0.43", features = ["bundled"] }

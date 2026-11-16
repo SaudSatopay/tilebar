@@ -14,6 +14,12 @@ export interface WidgetDef<T = unknown> {
    */
   event: string;
   Tile: FC<{ data: T | undefined }>;
+  /**
+   * Optional popover. Clicking the tile opens it above the tile in the shared popover window
+   * (`src/popover/PopoverRoot.tsx`), with the same `data` as the tile; the window is sized to it.
+   * Keep its size independent of `data` where possible, so the window doesn't resize as data
+   * arrives.
+   */
   Popover?: FC<{ data: T | undefined }>;
 }
 

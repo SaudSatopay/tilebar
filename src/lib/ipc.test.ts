@@ -23,3 +23,28 @@ test('quitAndRestore invokes quit_and_restore with no args', async () => {
   await cmd.quitAndRestore();
   expect(calls).toEqual([['quit_and_restore', {}]]);
 });
+
+async function recorded(call: () => Promise<unknown>): Promise<Array<[string, unknown]>> {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return null;
+  });
+  await call();
+  return calls;
+}
+
+test('popover commands pass the widget, anchor and content size through', async () => {
+  const anchor = { x: 10, y: 3, width: 54, height: 54 };
+  expect(await recorded(() => cmd.showPopover('now-playing', anchor))).toEqual([
+    ['show_popover', { widget: 'now-playing', anchor }],
+  ]);
+  expect(await recorded(() => cmd.hidePopover())).toEqual([['hide_popover', {}]]);
+  expect(await recorded(() => cmd.setPopoverContentSize('now-playing', 306, 112))).toEqual([
+    ['set_popover_content_size', { widget: 'now-playing', width: 306, height: 112 }],
+  ]);
+});
+
+test('mediaCommand invokes media_command with the command', async () => {
+  expect(await recorded(() => cmd.mediaCommand('play_pause'))).toEqual([['media_command', { cmd: 'play_pause' }]]);
+});

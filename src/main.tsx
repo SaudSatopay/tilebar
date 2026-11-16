@@ -2,7 +2,8 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Dock } from "./dock/Dock";
-import { PopoverRoot } from "./PopoverRoot";
+import { DockStateProvider } from "./lib/dockState";
+import { PopoverRoot } from "./popover/PopoverRoot";
 import { SettingsRoot } from "./SettingsRoot";
 import "./styles/tokens.css";
 import "./styles/global.css";
@@ -41,7 +42,8 @@ async function main() {
       ticker.freezeMinute(fixtures.MOCK_NOW);
       mockData = fixtures.mockData;
     }
-    root = <Dock mockData={mockData} />;
+    const dock = <Dock mockData={mockData} />;
+    root = mockData ? dock : <DockStateProvider>{dock}</DockStateProvider>;
   }
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
     <React.StrictMode>{root}</React.StrictMode>,
