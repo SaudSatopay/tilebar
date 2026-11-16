@@ -37,7 +37,10 @@ struct Group<'a> {
 }
 
 /// One group per pin (the first of any duplicate ids), in pin order; then one per unpinned
-/// `app_key`, in the order its first window appears. A window joins the first pin it matches.
+/// `app_key`, in the order its first window appears. A window joins the first pin whose key
+/// equals its `app_key` exactly; only if none does, the first pin its exe path matches. So a
+/// PWA or browser-profile window carrying its own pin's AUMID never lands on an earlier pin
+/// that merely shares the exe.
 fn groups<'a>(pinned: &[PinnedApp], windows: &'a [TrackedWindow]) -> Vec<Group<'a>> {
     let mut pins: Vec<&PinnedApp> = Vec::new();
     for p in pinned {
@@ -53,7 +56,8 @@ fn groups<'a>(pinned: &[PinnedApp], windows: &'a [TrackedWindow]) -> Vec<Group<'
         // Pin groups come first and in `pins` order, so a pin's index is its group's index.
         let at = pins
             .iter()
-            .position(|p| pin_matches(p, w))
+            .position(|p| pin_matches_key(p, w))
+            .or_else(|| pins.iter().position(|p| pin_matches_exe(p, w)))
             .or_else(|| groups.iter().position(|g| !g.pinned && same(&g.key, &w.app_key)));
         match at {
             Some(i) => groups[i].windows.push(w),
@@ -76,13 +80,22 @@ fn target_key(target: &LaunchTarget) -> String {
     }
 }
 
-/// A window belongs to a pin when its `app_key` or exe path equals the pin's `id` or target
-/// key, or when it runs from a Squirrel `app-<version>` folder next to the pinned exe.
-fn pin_matches(pin: &PinnedApp, w: &TrackedWindow) -> bool {
-    let target = target_key(&pin.target);
-    [pin.id.as_str(), target.as_str()].into_iter().any(|k| {
-        same(k, &w.app_key) || w.exe_path.as_deref().is_some_and(|e| same(k, e) || squirrel_match(k, e))
-    })
+/// The pin's `id` and target key.
+fn pin_keys(pin: &PinnedApp) -> [String; 2] {
+    [pin.id.clone(), target_key(&pin.target)]
+}
+
+/// Exact match: the window's `app_key` (AUMID, or exe path when it has none) equals the pin's
+/// `id` or target key.
+fn pin_matches_key(pin: &PinnedApp, w: &TrackedWindow) -> bool {
+    pin_keys(pin).iter().any(|k| same(k, &w.app_key))
+}
+
+/// Exe match: the window's exe path equals the pin's `id` or target key, or the window runs
+/// from a Squirrel `app-<version>` folder next to the pinned exe.
+fn pin_matches_exe(pin: &PinnedApp, w: &TrackedWindow) -> bool {
+    let Some(exe) = w.exe_path.as_deref() else { return false };
+    pin_keys(pin).iter().any(|k| same(k, exe) || squirrel_match(k, exe))
 }
 
 /// Squirrel installs (Discord, Claude) pin `<root>\x.exe`, a stub that starts
@@ -218,6 +231,30 @@ mod tests {
         assert_eq!(items[0].name, "Zed");
         assert_eq!(items[1].name, "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App");
         assert!(items.iter().all(|i| i.icon.is_empty()));
+    }
+
+    #[test]
+    fn exact_aumid_match_on_a_later_pin_beats_an_exe_match_on_an_earlier_one() {
+        // Seeded from two shortcuts to chrome.exe: the browser (id = exe) and a profile or PWA
+        // (id = its AUMID, since the exe id was taken).
+        let chrome = r"c:\program files\google\chrome\application\chrome.exe";
+        let pins = [
+            pin(chrome, LaunchTarget::Path(r"C:\P\Google Chrome.lnk".into())),
+            pin("Chrome.UserData.Profile1", LaunchTarget::Path(r"C:\P\Work Chrome.lnk".into())),
+        ];
+        let windows = [
+            // The profile's window: its own AUMID, the browser's exe.
+            win(1, "Chrome.UserData.Profile1", Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")),
+            // A browser window with the browser's AUMID, and one with none (keyed by exe path).
+            win(2, "Chrome", Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe")),
+            win(3, chrome, Some(chrome)),
+        ];
+        let items = build_items(&pins, &windows, None);
+        assert_eq!(keys(&items), vec![chrome, "Chrome.UserData.Profile1"]);
+        assert_eq!(items.iter().map(|i| i.window_count).collect::<Vec<_>>(), vec![2, 1]);
+        let hwnds = |key: &str| group_windows(&pins, &windows, key).iter().map(|w| w.hwnd).collect::<Vec<_>>();
+        assert_eq!(hwnds(chrome), vec![2, 3]);
+        assert_eq!(hwnds("Chrome.UserData.Profile1"), vec![1]);
     }
 
     #[test]
