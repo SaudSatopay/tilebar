@@ -49,6 +49,9 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Tilebar",
+    "shortDescription": "A widget dock that replaces the Windows taskbar",
+    "longDescription": "Tilebar replaces the Windows taskbar with a configurable glass dock of apps and live widgets.",
     "targets": [
       "msi"
     ],
