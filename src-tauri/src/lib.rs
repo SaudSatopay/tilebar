@@ -1,10 +1,11 @@
 mod config;
 mod emit;
 mod services;
+mod shell;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use tauri::Manager;
+use tauri::{Manager, RunEvent, WindowEvent};
 
 /// Daily-rolling log files in `<data dir>\logs`, keeping the last 7.
 fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -39,8 +40,9 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(snapshots.clone())
         .manage(Mutex::new(cfg.clone()))
-        .invoke_handler(tauri::generate_handler![emit::snapshot])
+        .invoke_handler(tauri::generate_handler![emit::snapshot, shell::set_dock_content_width])
         .setup(move |app| {
+            shell::setup(app)?;
             let ctx = services::ServiceCtx {
                 app: app.handle().clone(),
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),
@@ -51,6 +53,15 @@ pub fn run() {
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, event| match event {
+            RunEvent::WindowEvent { label, event: WindowEvent::ScaleFactorChanged { .. }, .. }
+                if label == "dock" =>
+            {
+                shell::appbar::request_reposition()
+            }
+            RunEvent::Exit => shell::appbar::APPBAR.unregister(),
+            _ => {}
+        });
 }

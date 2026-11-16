@@ -22,6 +22,7 @@
         "resizable": false,
         "shadow": false,
         "focus": false,
+        "focusable": false,
         "visible": false,
         "width": 1200,
         "height": 60

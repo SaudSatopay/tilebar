@@ -5,7 +5,13 @@ export function snapshot<T>(event: string): Promise<T | null> {
   return invoke<T | null>('snapshot', { event });
 }
 
+/** Reports the dock content's width in CSS px; Rust re-centers the dock window to it. */
+export function setDockContentWidth(width: number): Promise<void> {
+  return invoke<void>('set_dock_content_width', { width });
+}
+
 /** Typed command wrappers; later tasks add entries here. */
 export const cmd = {
   snapshot,
+  setDockContentWidth,
 };

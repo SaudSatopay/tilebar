@@ -4483,7 +4483,6 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "ts-rs",
- "window-vibrancy",
  "windows",
 ]
 
