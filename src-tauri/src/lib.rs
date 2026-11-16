@@ -47,6 +47,24 @@ fn install_panic_hook() {
     }));
 }
 
+/// Debug builds share the `tauri dev` console. Ctrl+C or closing it ends the process through
+/// `ExitProcess` with no hooks, and cargo's kill-on-close job may take the watchdog with it,
+/// so restore the taskbar first.
+#[cfg(debug_assertions)]
+fn install_console_ctrl_handler() {
+    use windows::Win32::System::Console::SetConsoleCtrlHandler;
+
+    unsafe extern "system" fn on_console_ctrl(event: u32) -> windows::core::BOOL {
+        tracing::warn!("console control event {event}: restoring the taskbar before exit");
+        shell::taskbar::emergency_restore();
+        // Not handled: the default handler still ends the process.
+        false.into()
+    }
+    if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(on_console_ctrl), true) } {
+        tracing::warn!("SetConsoleCtrlHandler failed: {e}");
+    }
+}
+
 /// The watchdog role these process arguments ask for (`--watchdog <pid>` and its launcher);
 /// `None` means run the app.
 pub fn watchdog_role(args: impl IntoIterator<Item = String>) -> Option<WatchdogRole> {
@@ -63,6 +81,8 @@ pub fn run_watchdog(role: WatchdogRole) -> ExitCode {
 pub fn run() {
     *LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = init_tracing(&config::APP_NAME.to_lowercase());
     install_panic_hook();
+    #[cfg(debug_assertions)]
+    install_console_ctrl_handler();
     let cfg = config::Config::load(&config::data_dir());
     let snapshots = emit::SnapshotStore::default();
 

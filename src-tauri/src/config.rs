@@ -59,6 +59,19 @@ pub struct SavedTaskbar {
     pub was_autohide: bool,
     pub hidden_by_us: bool,
     pub clean_shutdown: bool,
+    /// The process that saved this state; the watchdog's `watchdog-restored-<pid>` marker
+    /// names it. 0 in configs written before the field existed.
+    #[serde(default)]
+    pub pid: u32,
+}
+
+/// What a side-effect-free read of `config.json` found (see [`Config::read`]).
+#[derive(Debug)]
+pub enum ConfigRead {
+    Missing,
+    Loaded(Config),
+    /// Unreadable or unparseable; the reason.
+    Unreadable(String),
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
@@ -120,6 +133,20 @@ impl Config {
         }
     }
 
+    /// Reads `config.json` from `dir` with no side effects: unlike [`load`](Self::load) it
+    /// never moves a bad file aside and never substitutes defaults. For the watchdog, which
+    /// must not mistake an unreadable config for "nothing to restore".
+    pub fn read(dir: &Path) -> ConfigRead {
+        match std::fs::read_to_string(dir.join("config.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigRead::Missing,
+            Err(e) => ConfigRead::Unreadable(format!("read: {e}")),
+            Ok(text) => match serde_json::from_str::<Config>(&text) {
+                Ok(c) => ConfigRead::Loaded(c),
+                Err(e) => ConfigRead::Unreadable(format!("parse: {e}")),
+            },
+        }
+    }
+
     fn set_aside(dir: &Path) {
         let bad = dir.join("config.json.bad");
         if let Err(e) = std::fs::rename(dir.join("config.json"), &bad) {
@@ -176,7 +203,7 @@ mod tests {
         c.weather.city = Some(City { name: "Oslo".into(), lat: 59.9, lon: 10.7 });
         c.weather.unit = Some(TempUnit::F);
         c.pinned.push(PinnedApp { id: "a".into(), name: "A".into(), target: LaunchTarget::Aumid("x!y".into()) });
-        c.saved_taskbar = Some(SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false });
+        c.saved_taskbar = Some(SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false, pid: 4242 });
         c.save(d.path()).unwrap();
         assert!(!d.path().join("config.json.tmp").exists());
         assert_eq!(Config::load(d.path()), c);
@@ -215,5 +242,32 @@ mod tests {
         assert!(d.path().join("config.json.bad").join("marker").exists());
         c.save(d.path()).unwrap();
         assert!(d.path().join("config.json.bad").join("marker").exists());
+    }
+    #[test]
+    fn saved_taskbar_without_pid_still_loads() {
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join("config.json"),
+            r#"{"saved_taskbar":{"was_autohide":true,"hidden_by_us":true,"clean_shutdown":false}}"#,
+        )
+        .unwrap();
+        let c = Config::load(d.path());
+        assert_eq!(
+            c.saved_taskbar,
+            Some(SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false, pid: 0 })
+        );
+        assert!(!d.path().join("config.json.bad").exists());
+    }
+    #[test]
+    fn read_reports_missing_loaded_and_unreadable_without_side_effects() {
+        let d = tempdir().unwrap();
+        assert!(matches!(Config::read(d.path()), ConfigRead::Missing));
+        Config::default().save(d.path()).unwrap();
+        assert!(matches!(Config::read(d.path()), ConfigRead::Loaded(c) if c == Config::default()));
+        fs::write(d.path().join("config.json"), "{nope").unwrap();
+        assert!(matches!(Config::read(d.path()), ConfigRead::Unreadable(why) if why.starts_with("parse")));
+        // Unlike load(): the bad file stays where it is.
+        assert_eq!(fs::read_to_string(d.path().join("config.json")).unwrap(), "{nope");
+        assert!(!d.path().join("config.json.bad").exists());
     }
 }

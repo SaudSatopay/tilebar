@@ -11,7 +11,8 @@
 //! path), [`emergency_restore`] (panic hook, `WM_ENDSESSION`) and, from outside the process,
 //! the watchdog (`watchdog.rs`), which calls [`restore`] with the state saved in the config.
 
-use std::path::Path;
+use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
@@ -26,8 +27,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_GETSTATE, ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, FindWindowW, GetClassNameW, ShowWindow, ShowWindowAsync, EVENT_OBJECT_SHOW,
-    OBJID_WINDOW, SW_HIDE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    FindWindowExW, FindWindowW, GetClassNameW, IsWindowVisible, ShowWindow, ShowWindowAsync,
+    EVENT_OBJECT_SHOW, OBJID_WINDOW, SW_HIDE, SW_SHOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
 };
 
 use super::{appbar, msgwindow, watchdog};
@@ -47,6 +48,9 @@ static WAS_AUTOHIDE: AtomicBool = AtomicBool::new(false);
 static OPS: Mutex<()> = Mutex::new(());
 /// Set by the first [`quit_and_restore`]; later calls (e.g. from `ExitRequested`) do nothing.
 static QUITTING: AtomicBool = AtomicBool::new(false);
+/// Whether the last restore in this process failed (any step). Quit then records an unclean
+/// shutdown, so the watchdog redoes the full restore right after exit.
+static RESTORE_INCOMPLETE: AtomicBool = AtomicBool::new(false);
 
 const NOT_HIDDEN: u8 = 0;
 /// Byte of the StuckRects3 `Settings` blob that holds the `ABS_*` flags.
@@ -56,6 +60,13 @@ const STUCK_RECTS3: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Expl
 const MAX_TRAYS: usize = 32;
 /// How long [`emergency_restore`] waits for a running hide / restore before going ahead anyway.
 const EMERGENCY_LOCK_WAIT: Duration = Duration::from_millis(500);
+/// Restore re-checks (and re-fixes) the result this many times...
+const VERIFY_ATTEMPTS: u32 = 3;
+/// ...each after this pause, so a guard `ShowWindowAsync(SW_HIDE)` still queued at Explorer
+/// lands before we look.
+const VERIFY_SETTLE: Duration = Duration::from_millis(50);
+/// `<data dir>\watchdog-restored-<pid>`: the watchdog restored the taskbar after `pid` died.
+const RESTORED_MARKER_PREFIX: &str = "watchdog-restored-";
 
 /// What startup must do before hiding the taskbar again.
 #[derive(Debug)]
@@ -70,11 +81,80 @@ fn left_hidden(saved: Option<&SavedTaskbar>) -> bool {
     saved.is_some_and(|s| s.hidden_by_us && !s.clean_shutdown)
 }
 
-pub fn startup_action(saved: Option<&SavedTaskbar>) -> StartupAction {
-    if left_hidden(saved) {
+/// `watchdog_restored`: the watchdog left a marker for `saved.pid`, i.e. it already restored
+/// the taskbar after that run died. Restoring again would undo whatever the user changed since.
+pub fn startup_action(saved: Option<&SavedTaskbar>, watchdog_restored: bool) -> StartupAction {
+    if left_hidden(saved) && !watchdog_restored {
         StartupAction::RestoreThenProceed
     } else {
         StartupAction::Proceed
+    }
+}
+
+/// What quit writes back: a clean shutdown if the restore worked, otherwise "still hidden,
+/// unclean", so the watchdog redoes the full (idempotent) restore as soon as we exit.
+fn record_exit(saved: &mut SavedTaskbar, restored: bool) {
+    saved.hidden_by_us = !restored;
+    saved.clean_shutdown = restored;
+}
+
+/// What is still wrong after a restore, from `ABM_GETSTATE` and every tray's visibility.
+#[derive(Debug, PartialEq, Eq)]
+struct Mismatch {
+    autohide_wrong: bool,
+    /// Indexes (into the tray list) of trays still hidden.
+    hidden_trays: Vec<usize>,
+    no_trays: bool,
+}
+
+impl fmt::Display for Mismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        if self.autohide_wrong {
+            parts.push("auto-hide state wrong".to_string());
+        }
+        if !self.hidden_trays.is_empty() {
+            parts.push(format!("{} tray(s) hidden", self.hidden_trays.len()));
+        }
+        if self.no_trays {
+            parts.push("no taskbar windows (Explorer not running?)".to_string());
+        }
+        f.write_str(&parts.join(", "))
+    }
+}
+
+fn restore_mismatch(abm_state: u32, was_autohide: bool, trays_visible: &[bool]) -> Option<Mismatch> {
+    let m = Mismatch {
+        autohide_wrong: (abm_state & ABS_AUTOHIDE != 0) != was_autohide,
+        hidden_trays: trays_visible.iter().enumerate().filter(|(_, v)| !**v).map(|(i, _)| i).collect(),
+        no_trays: trays_visible.is_empty(),
+    };
+    (m.autohide_wrong || !m.hidden_trays.is_empty() || m.no_trays).then_some(m)
+}
+
+fn restored_marker_name(pid: u32) -> String {
+    format!("{RESTORED_MARKER_PREFIX}{pid}")
+}
+
+fn is_restored_marker(name: &str) -> bool {
+    name.strip_prefix(RESTORED_MARKER_PREFIX)
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The file the watchdog writes after restoring the taskbar for dead process `pid`.
+pub fn restored_marker(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(restored_marker_name(pid))
+}
+
+/// Deletes every watchdog marker in `dir` (they only describe runs that are over).
+fn remove_restored_markers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(is_restored_marker)
+            && let Err(e) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!("taskbar: removing {}: {e}", entry.path().display());
+        }
     }
 }
 
@@ -139,7 +219,12 @@ fn ops() -> MutexGuard<'static, ()> {
 
 /// The current taskbar state, to persist **before** [`apply_hide`] changes anything.
 pub fn current_state() -> SavedTaskbar {
-    SavedTaskbar { was_autohide: abm_getstate() & ABS_AUTOHIDE != 0, hidden_by_us: true, clean_shutdown: false }
+    SavedTaskbar {
+        was_autohide: abm_getstate() & ABS_AUTOHIDE != 0,
+        hidden_by_us: true,
+        clean_shutdown: false,
+        pid: std::process::id(),
+    }
 }
 
 /// The mode this process has the taskbar hidden in, or `None` when it isn't hiding it.
@@ -230,17 +315,35 @@ pub fn rehide(mode: TaskbarMode) {
     tracing::info!("taskbar: re-hidden after Explorer restart ({mode:?}; {hidden} trays SW_HIDE)");
 }
 
-/// Startup (spec §5.3): restore what a crashed run left hidden, start the watchdog, persist
-/// the current state, then hide. Nothing is hidden unless the watchdog runs and the state is
-/// saved; on error the taskbar is left as it is.
+/// Startup (spec §5.3): restore what a crashed run left hidden (unless its watchdog already
+/// did), show any tray still hidden, start the watchdog, persist the current state, then
+/// hide. Nothing is hidden unless the watchdog runs and the state is saved; on error the
+/// taskbar is left as it is.
 pub fn startup(cfg: &mut Config, dir: &Path) -> anyhow::Result<()> {
-    if let (StartupAction::RestoreThenProceed, Some(prev)) =
-        (startup_action(cfg.saved_taskbar.as_ref()), cfg.saved_taskbar.as_ref())
-    {
-        tracing::warn!("taskbar: the last run left it hidden without a clean shutdown; restoring {prev:?} first");
-        if let Err(e) = restore(prev) {
-            tracing::error!("taskbar: startup restore: {e:#}");
+    let prev = cfg.saved_taskbar.as_ref();
+    let watchdog_restored = prev.is_some_and(|p| p.pid != 0 && restored_marker(dir, p.pid).exists());
+    match (startup_action(prev, watchdog_restored), prev) {
+        (StartupAction::RestoreThenProceed, Some(prev)) => {
+            tracing::warn!("taskbar: the last run left it hidden without a clean shutdown; restoring {prev:?} first");
+            if let Err(e) = restore(prev) {
+                tracing::error!("taskbar: startup restore: {e:#}");
+            }
         }
+        _ if watchdog_restored => {
+            tracing::info!("taskbar: the watchdog already restored it after the last run; keeping the current state");
+        }
+        _ => {}
+    }
+    remove_restored_markers(dir);
+    // Explorer never SW_HIDEs its own trays, so a hidden one is a dead run's leftover with no
+    // saved state to restore it from (e.g. the config was lost).
+    let shown = show_hidden_trays();
+    if shown > 0 {
+        tracing::warn!(
+            "taskbar: {shown} tray(s) were hidden with nothing to restore them from; shown again. \
+             ABM_GETSTATE is {}; its auto-hide may be a leftover of ours too, and is kept as the user's",
+            abm_getstate()
+        );
     }
     watchdog::spawn().context("starting the watchdog")?;
     cfg.saved_taskbar = Some(current_state());
@@ -265,30 +368,38 @@ pub fn quit_and_restore(app: &AppHandle) {
         return;
     }
     tracing::info!("quit: restoring the taskbar");
-    match restore_hidden() {
-        Ok(true) => {}
-        Ok(false) => tracing::info!("quit: the taskbar was not hidden by this process"),
-        Err(e) => tracing::error!("quit: taskbar restore: {e:#}"),
-    }
+    let restored = match restore_hidden() {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::info!("quit: the taskbar was not hidden by this process");
+            true
+        }
+        Err(e) => {
+            tracing::error!("quit: taskbar restore: {e:#}");
+            false
+        }
+    };
+    // An earlier restore in this process (panic hook, WM_ENDSESSION) may have failed too.
+    let restored = restored && !RESTORE_INCOMPLETE.load(Ordering::Acquire);
     appbar::APPBAR.unregister();
-    record_clean_shutdown(app);
+    record_shutdown(app, restored);
     app.exit(0);
 }
 
-fn record_clean_shutdown(app: &AppHandle) {
+fn record_shutdown(app: &AppHandle, restored: bool) {
     let Some(state) = app.try_state::<Mutex<Config>>() else {
-        tracing::error!("quit: no config state; clean shutdown not recorded");
+        tracing::error!("quit: no config state; shutdown not recorded");
         return;
     };
     let mut cfg = state.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(saved) = cfg.saved_taskbar.as_mut() else {
         return;
     };
-    saved.hidden_by_us = false;
-    saved.clean_shutdown = true;
+    record_exit(saved, restored);
     match cfg.save(&config::data_dir()) {
-        Ok(()) => tracing::info!("quit: clean shutdown recorded"),
-        Err(e) => tracing::error!("quit: saving the clean shutdown: {e:#}"),
+        Ok(()) if restored => tracing::info!("quit: clean shutdown recorded"),
+        Ok(()) => tracing::warn!("quit: restore incomplete; recorded as unclean so the watchdog restores again"),
+        Err(e) => tracing::error!("quit: saving the shutdown state: {e:#}"),
     }
 }
 
@@ -308,15 +419,70 @@ fn restore_steps(was_autohide: bool) -> anyhow::Result<()> {
     }
     // 2. Explorer re-shows the trays itself on this...
     abm_setstate(if was_autohide { ABS_AUTOHIDE } else { 0 });
-    // 3. ...and this makes sure.
+    // 3. ...and this makes sure; then check, re-fixing what a late guard hide undid.
     let shown = set_trays_visible(true);
+    let verified = verify_restored(was_autohide);
     // 4. Explorer may still hold our auto-hide for the next sign-in.
     let fixed = fix_stuck_rects(was_autohide);
-    tracing::info!(
-        "taskbar: restored (auto-hide {was_autohide}; {shown} trays SW_SHOW; ABM_GETSTATE now {})",
-        abm_getstate()
-    );
-    fixed
+    let result = match (verified, fixed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
+        (Err(v), Err(f)) => Err(v.context(format!("also: {f:#}"))),
+    };
+    RESTORE_INCOMPLETE.store(result.is_err(), Ordering::Release);
+    match &result {
+        Ok(()) => tracing::info!(
+            "taskbar: restored (auto-hide {was_autohide}; {shown} trays SW_SHOW; ABM_GETSTATE now {})",
+            abm_getstate()
+        ),
+        Err(e) => tracing::error!("taskbar: restore incomplete (auto-hide {was_autohide}): {e:#}"),
+    }
+    result
+}
+
+/// Checks that `ABM_GETSTATE` and every tray's visibility match the restored state, after a
+/// short settle; re-applies whatever doesn't (a guard `SW_HIDE` posted just before the guard
+/// went off can land after our `SW_SHOW`). Errors if it still doesn't match.
+fn verify_restored(was_autohide: bool) -> anyhow::Result<()> {
+    let want = if was_autohide { ABS_AUTOHIDE } else { 0 };
+    let mut fixes = 0;
+    loop {
+        std::thread::sleep(VERIFY_SETTLE);
+        let trays = trays();
+        let visible: Vec<bool> = trays.iter().map(|&t| unsafe { IsWindowVisible(t) }.as_bool()).collect();
+        let Some(mismatch) = restore_mismatch(abm_getstate(), was_autohide, &visible) else {
+            return Ok(());
+        };
+        if fixes == VERIFY_ATTEMPTS {
+            anyhow::bail!("taskbar not restored: {mismatch}");
+        }
+        fixes += 1;
+        tracing::warn!("taskbar: restore check {fixes}: {mismatch}; re-applying");
+        if mismatch.autohide_wrong {
+            abm_setstate(want);
+        }
+        for &i in &mismatch.hidden_trays {
+            let _ = unsafe { ShowWindow(trays[i], SW_SHOW) };
+        }
+    }
+}
+
+/// `SW_SHOW` on every tray, for when the state to restore is unknown (watchdog). Returns how
+/// many there were.
+pub fn show_trays() -> usize {
+    set_trays_visible(true)
+}
+
+/// `SW_SHOW` on every tray that is hidden. Returns how many were.
+fn show_hidden_trays() -> usize {
+    let mut shown = 0;
+    for tray in trays() {
+        if !unsafe { IsWindowVisible(tray) }.as_bool() {
+            let _ = unsafe { ShowWindow(tray, SW_SHOW) };
+            shown += 1;
+        }
+    }
+    shown
 }
 
 fn install_guard() {
@@ -463,19 +629,19 @@ mod tests {
     use super::*;
 
     fn saved(hidden: bool, clean: bool) -> SavedTaskbar {
-        SavedTaskbar { was_autohide: false, hidden_by_us: hidden, clean_shutdown: clean }
+        SavedTaskbar { was_autohide: false, hidden_by_us: hidden, clean_shutdown: clean, pid: 7 }
     }
     #[test]
     fn startup_with_no_saved_state_proceeds() {
-        assert!(matches!(startup_action(None), StartupAction::Proceed));
+        assert!(matches!(startup_action(None, false), StartupAction::Proceed));
     }
     #[test]
     fn startup_after_crash_restores_first() {
-        assert!(matches!(startup_action(Some(&saved(true, false))), StartupAction::RestoreThenProceed));
+        assert!(matches!(startup_action(Some(&saved(true, false)), false), StartupAction::RestoreThenProceed));
     }
     #[test]
     fn startup_after_clean_exit_proceeds() {
-        assert!(matches!(startup_action(Some(&saved(false, true))), StartupAction::Proceed));
+        assert!(matches!(startup_action(Some(&saved(false, true)), false), StartupAction::Proceed));
     }
     #[test]
     fn watchdog_restores_on_unclean_exit() {
@@ -518,7 +684,7 @@ mod tests {
     }
     #[test]
     fn startup_proceeds_when_the_last_run_never_hid() {
-        assert!(matches!(startup_action(Some(&saved(false, false))), StartupAction::Proceed));
+        assert!(matches!(startup_action(Some(&saved(false, false)), false), StartupAction::Proceed));
     }
     #[test]
     fn fixed_settings_rewrites_only_a_wrong_bit() {
@@ -550,5 +716,54 @@ mod tests {
             assert_eq!(mode_from_code(mode_code(mode)), Some(mode));
         }
         assert_eq!(mode_from_code(NOT_HIDDEN), None);
+    }
+
+    // Review fix round 1.
+    #[test]
+    fn startup_after_watchdog_restore_proceeds() {
+        // The watchdog already put the taskbar back; restoring again would undo user changes.
+        assert!(matches!(startup_action(Some(&saved(true, false)), true), StartupAction::Proceed));
+        assert!(matches!(startup_action(None, true), StartupAction::Proceed));
+    }
+    #[test]
+    fn exit_record_is_clean_only_when_the_restore_worked() {
+        let mut s = saved(true, false);
+        record_exit(&mut s, true);
+        assert_eq!((s.hidden_by_us, s.clean_shutdown), (false, true));
+        assert!(!watchdog_should_restore(Some(&s)));
+        record_exit(&mut s, false);
+        assert_eq!((s.hidden_by_us, s.clean_shutdown), (true, false));
+        // A failed restore at quit makes the watchdog redo it after exit.
+        assert!(watchdog_should_restore(Some(&s)));
+        assert_eq!((s.was_autohide, s.pid), (false, 7));
+    }
+    #[test]
+    fn restore_check_accepts_only_the_exact_state() {
+        assert_eq!(restore_mismatch(0, false, &[true, true]), None);
+        assert_eq!(restore_mismatch(ABS_AUTOHIDE, true, &[true]), None);
+        // Other ABS bits don't matter.
+        assert_eq!(restore_mismatch(2, false, &[true]), None);
+        let m = restore_mismatch(ABS_AUTOHIDE, false, &[true, false]).unwrap();
+        assert_eq!(m, Mismatch { autohide_wrong: true, hidden_trays: vec![1], no_trays: false });
+        assert_eq!(m.to_string(), "auto-hide state wrong, 1 tray(s) hidden");
+        let m = restore_mismatch(0, true, &[]).unwrap();
+        assert_eq!(m, Mismatch { autohide_wrong: true, hidden_trays: vec![], no_trays: true });
+        assert_eq!(restore_mismatch(0, false, &[false, false]).unwrap().hidden_trays, vec![0, 1]);
+    }
+    #[test]
+    fn restored_markers_are_named_by_pid_and_cleaned_up() {
+        assert_eq!(restored_marker_name(1234), "watchdog-restored-1234");
+        assert!(is_restored_marker("watchdog-restored-1234"));
+        assert!(!is_restored_marker("watchdog-restored-"));
+        assert!(!is_restored_marker("watchdog-restored-12a"));
+        assert!(!is_restored_marker("config.json"));
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(restored_marker(d.path(), 1), b"").unwrap();
+        std::fs::write(restored_marker(d.path(), 22), b"").unwrap();
+        std::fs::write(d.path().join("config.json"), b"{}").unwrap();
+        remove_restored_markers(d.path());
+        assert!(!restored_marker(d.path(), 1).exists());
+        assert!(!restored_marker(d.path(), 22).exists());
+        assert!(d.path().join("config.json").exists());
     }
 }
