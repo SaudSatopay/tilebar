@@ -29,7 +29,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com_StructuredStorage", "Win32_System_Variant",
     "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_UI_Shell_PropertiesSystem",
     "Win32_Devices_FunctionDiscovery", "Win32_Storage_FileSystem",
-    "Media_Control", "Devices_Radios", "System_Power", "Storage_Streams", "Foundation", "Foundation_Collections",
+    "Media_Control", "Devices_Radios", "Devices_Enumeration", "System_Power", "Storage_Streams", "Foundation", "Foundation_Collections",
 ] }
 # `#[windows::core::implement]` (COM callbacks) expands to `windows_core::` paths.
 windows-core = "0.62"

@@ -102,7 +102,9 @@ pub fn run() {
             shell::ms_settings::open_settings,
             services::audio::set_volume,
             services::audio::toggle_mute,
-            services::audio::nudge_volume
+            services::audio::nudge_volume,
+            services::radios::set_radio,
+            shell::keys::notification_center
         ])
         .setup(move |app| {
             shell::setup(app)?;
@@ -115,6 +117,7 @@ pub fn run() {
             let all: Vec<Arc<dyn services::Service>> = vec![
                 Arc::new(services::battery::BatteryService::default()),
                 Arc::new(services::audio::AudioService),
+                Arc::new(services::radios::RadiosService),
             ];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())

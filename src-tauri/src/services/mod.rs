@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod battery;
+pub mod radios;
 
 use crate::emit::SnapshotStore;
 use std::sync::atomic::AtomicBool;

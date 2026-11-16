@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import type { RadioKind } from './bindings/RadioKind';
 
 /** Latest published payload for an event, or null if nothing has been emitted yet. */
 export function snapshot<T>(event: string): Promise<T | null> {
@@ -35,6 +36,16 @@ export function nudgeVolume(delta: number): Promise<void> {
   return invoke<void>('nudge_volume', { delta });
 }
 
+/** Turns a radio on or off; the new state arrives on `widget:quick-toggles`. */
+export function setRadio(kind: RadioKind, on: boolean): Promise<void> {
+  return invoke<void>('set_radio', { kind, on });
+}
+
+/** Opens the Windows notification center (Win+N). */
+export function notificationCenter(): Promise<void> {
+  return invoke<void>('notification_center');
+}
+
 /** Typed command wrappers; later tasks add entries here. */
 export const cmd = {
   snapshot,
@@ -44,4 +55,6 @@ export const cmd = {
   setVolume,
   toggleMute,
   nudgeVolume,
+  setRadio,
+  notificationCenter,
 };
