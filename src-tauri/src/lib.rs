@@ -41,7 +41,7 @@ fn init_tracing(prefix: &str) -> Option<WorkerGuard> {
     Some(guard)
 }
 
-/// Any panic restores the taskbar first (spec Â§5.3), then reports as usual.
+/// Any panic restores the taskbar first (spec §5.3), then reports as usual.
 fn install_panic_hook() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
