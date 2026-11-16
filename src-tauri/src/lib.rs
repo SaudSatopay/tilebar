@@ -126,7 +126,11 @@ pub fn run() {
             services::audio::toggle_mute,
             services::audio::nudge_volume,
             services::radios::set_radio,
-            shell::keys::notification_center
+            shell::keys::notification_center,
+            shell::start_menu,
+            apps::actions::app_click,
+            apps::actions::app_action,
+            apps::actions::app_menu_closed
         ])
         .setup(move |app| {
             shell::setup(app)?;

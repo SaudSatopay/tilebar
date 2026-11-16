@@ -38,6 +38,7 @@ afterEach(() => {
   cleanup(); // unmount (and unlisten) while the IPC mocks still exist
   clearMocks();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const order = (root: HTMLElement) =>
@@ -152,4 +153,75 @@ test('a tile that handled its own right-click keeps the dock menu away', async (
   fireEvent.contextMenu(tile);
   await new Promise((r) => setTimeout(r, 20));
   expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
+});
+
+const appItems = (n: number) =>
+  Array.from({ length: n }, (_, i) => ({
+    key: `app-${i}`,
+    name: `App ${i}`,
+    icon: '',
+    pinned: i < 5,
+    running: true,
+    active: false,
+    window_count: 1,
+  }));
+
+test('right-clicking an app opens only its own menu, never the dock menu', async () => {
+  let rid = 0;
+  mockIPC(
+    (cmd, args) => {
+      calls.push([cmd, args]);
+      // Menu.new resolves to [resource id, menu id].
+      return cmd === 'plugin:menu|new' ? [++rid, `menu-${rid}`] : null;
+    },
+    { shouldMockEvents: true },
+  );
+  render(<Dock layout={['battery', 'apps']} mockData={{ battery, apps: { items: appItems(2) } }} />);
+  const notPrevented = fireEvent.contextMenu(screen.getByRole('button', { name: 'App 0' }));
+  expect(notPrevented).toBe(false);
+  await waitFor(() => expect(calls.map(([c]) => c)).toContain('app_menu_closed'));
+  expect(calls.map(([c]) => c)).toContain('plugin:menu|popup');
+  expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
+});
+
+test('right-clicking the Start button (no menu of its own) still pops the dock menu', async () => {
+  render(<Dock layout={['apps']} mockData={{ apps: { items: appItems(2) } }} />);
+  fireEvent.contextMenu(screen.getByRole('button', { name: 'Start' }));
+  await waitFor(() => expect(calls.map(([c]) => c)).toContain('show_dock_menu'));
+  expect(calls.map(([c]) => c)).not.toContain('plugin:menu|new');
+});
+
+test('apps_overflow_scrolls: 40 apps sit in the scrolling section; the other tiles never shrink', () => {
+  const items = Array.from({ length: 40 }, (_, i) => ({
+    key: `app-${i}`,
+    name: `App ${i}`,
+    icon: '',
+    pinned: i < 5,
+    running: true,
+    active: false,
+    window_count: 1,
+  }));
+  const { container } = render(
+    <Dock
+      layout={['battery', 'apps', 'clock-weather']}
+      mockData={{ battery: { present: true, percent: 50, charging: false }, apps: { items } }}
+    />,
+  );
+  const scroller = container.querySelector('[data-apps-scroll]')!;
+  expect(scroller).toHaveClass('scroller');
+  expect(scroller.querySelectorAll('button')).toHaveLength(40);
+  // `.apps` (flex: 0 1 auto; min-width: 0) is the dock's one shrinkable item and `.scroller`
+  // (overflow-x: auto) scrolls, with the Start button outside it; the other tiles carry `.tile`
+  // (flex: none). jsdom computes no layout, so the real overflow is checked live.
+  expect(container.querySelector('[data-widget="apps"] > *')).toHaveClass('apps');
+  expect(screen.getByRole('button', { name: 'Start' }).closest('[data-apps-scroll]')).toBeNull();
+  for (const id of ['battery', 'clock-weather']) {
+    expect(container.querySelector(`[data-widget="${id}"] > *`)).toHaveClass('tile');
+  }
+});
+
+test('the dock is capped at the screen width minus its side margins', () => {
+  vi.spyOn(window.screen, 'width', 'get').mockReturnValue(1920);
+  const { container } = render(<Dock layout={['battery']} />);
+  expect((container.firstChild as HTMLElement).style.getPropertyValue('--dock-max-width')).toBe('1888px');
 });

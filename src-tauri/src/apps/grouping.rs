@@ -68,7 +68,7 @@ fn groups<'a>(pinned: &[PinnedApp], windows: &'a [TrackedWindow]) -> Vec<Group<'
 }
 
 /// Case-insensitive equality: exe paths and AUMIDs are case-insensitive on Windows.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || (!(a.is_ascii() && b.is_ascii()) && a.to_lowercase() == b.to_lowercase())
 }
 

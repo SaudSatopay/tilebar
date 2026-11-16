@@ -76,7 +76,8 @@ pub fn cache_file_name(source: &str, stamp: u64, px: u32) -> String {
     format!("{hash:016x}.png")
 }
 
-fn apps_folder(aumid: &str) -> String {
+/// The shell path that opens (or names) a Start-menu app by AUMID.
+pub(crate) fn apps_folder(aumid: &str) -> String {
     format!(r"shell:AppsFolder\{aumid}")
 }
 

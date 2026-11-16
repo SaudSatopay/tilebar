@@ -6,6 +6,7 @@ pub mod dock_window;
 pub mod fullscreen;
 pub mod geometry;
 pub mod idle;
+pub mod input;
 pub mod keys;
 pub mod ms_settings;
 pub mod msgwindow;
@@ -16,7 +17,9 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::Context;
 use tauri::{App, AppHandle, Manager};
-use windows::Win32::Foundation::RECT;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SC_TASKLIST, WM_SYSCOMMAND};
 
 use crate::config::{self, Config};
 use geometry::{Edge, Rect};
@@ -104,6 +107,20 @@ pub fn set_dock_content_width(width: f64) {
         return;
     }
     msgwindow::run_on_msg_thread(Box::new(move || appbar::APPBAR.set_content_width(width)));
+}
+
+/// The Start button: toggles the Start menu with `SC_TASKLIST` posted to the (hidden) taskbar
+/// (spec §14). Only if that can't be sent, it taps the Windows key instead.
+#[tauri::command]
+pub fn start_menu() {
+    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok().filter(|h| !h.is_invalid());
+    let posted = tray.is_some_and(|tray| {
+        unsafe { PostMessageW(Some(tray), WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0)) }.is_ok()
+    });
+    if !posted {
+        tracing::warn!("start_menu: no Shell_TrayWnd to post SC_TASKLIST to; pressing the Windows key");
+        input::press_win();
+    }
 }
 
 /// Restores the Windows taskbar and quits (`taskbar::quit_and_restore`).

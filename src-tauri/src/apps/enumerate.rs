@@ -19,8 +19,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumWindows, GetAncestor, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GA_ROOTOWNER, GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 use super::eligibility::{is_desktop, is_shell_ui, is_taskbar_eligible, WindowInfo};
@@ -100,6 +101,12 @@ pub fn is_ours(hwnd: isize) -> bool {
 
 pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { IsIconic(HWND(hwnd as _)) }.as_bool()
+}
+
+/// The window at the root of `hwnd`'s parent and owner chain (`GA_ROOTOWNER`): the app window
+/// behind an owned dialog. 0 if `hwnd` is gone.
+pub fn root_owner(hwnd: isize) -> isize {
+    unsafe { GetAncestor(HWND(hwnd as _), GA_ROOTOWNER) }.0 as isize
 }
 
 /// The window's current title (empty if it has none or is gone).
