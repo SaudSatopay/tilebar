@@ -27,14 +27,28 @@ function dockMaxWidth(): number | undefined {
 interface DockProps {
   /**
    * Ordered widget ids; unknown ids are skipped. Omitted: `config.layout` from Rust (the list it
-   * starts services from), or the default layout if that can't be read (or in mock mode).
+   * starts services from), or the default layout if that can't be read, names no known widget,
+   * or in mock mode.
    */
   layout?: readonly string[];
   /** Dev-only mock payloads keyed by widget id; replaces IPC for every tile. */
   mockData?: Record<string, unknown>;
 }
 
-/** `fixed` if given, else `config.layout` from Rust; the default layout if that fails. `null` until known. */
+const known = (id: string) => Object.prototype.hasOwnProperty.call(registry, id);
+
+/**
+ * `ids` from Rust, or the default layout when they aren't a list or name no known widget: a dock
+ * with no tile never reports its width, which would leave an empty glass strip.
+ */
+function usableLayout(ids: unknown): readonly string[] {
+  if (!Array.isArray(ids)) return DEFAULT_LAYOUT;
+  if (ids.some(known)) return ids;
+  console.warn('config.layout names no known widget; showing the default layout', ids);
+  return DEFAULT_LAYOUT;
+}
+
+/** `fixed` if given, else `config.layout` from Rust ([`usableLayout`]); the default layout if that fails. `null` until known. */
 function useLayout(fixed: readonly string[] | undefined): readonly string[] | null {
   const [loaded, setLoaded] = useState<readonly string[] | null>(null);
   const skip = fixed !== undefined;
@@ -43,7 +57,7 @@ function useLayout(fixed: readonly string[] | undefined): readonly string[] | nu
     let active = true;
     cmd.getLayout().then(
       (ids) => {
-        if (active) setLoaded(Array.isArray(ids) ? ids : DEFAULT_LAYOUT);
+        if (active) setLoaded(usableLayout(ids));
       },
       (err) => {
         console.warn('get_layout failed; showing the default layout', err);
@@ -92,7 +106,7 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
     return () => ro.disconnect();
   }, []);
 
-  const defs = (layout ?? []).map((id) => registry[id]).filter((d): d is WidgetDef => d !== undefined);
+  const defs = (layout ?? []).filter(known).map((id) => registry[id]);
 
   return (
     <div

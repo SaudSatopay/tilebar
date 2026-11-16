@@ -91,6 +91,35 @@ test('falls back to the default layout when get_layout fails', async () => {
   await waitFor(() => expect(order(container)).toEqual([...DEFAULT_LAYOUT]));
 });
 
+// Task 17a A4: a config.layout with no known widget rendered no tile, so the dock never
+// reported a width and stayed an empty glass strip.
+test.each([[[]], [['no-such-widget']]])('config.layout %j falls back to the default layout', async (layout) => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const observers: Array<() => void> = [];
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(private cb: ResizeObserverCallback) {}
+      observe(target: Element) {
+        const entry = { target, borderBoxSize: [{ inlineSize: 812, blockSize: 60 }] } as unknown as ResizeObserverEntry;
+        const fire = () => this.cb([entry], this as unknown as ResizeObserver);
+        observers.push(fire);
+        fire();
+      }
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  mockIPC((cmd, args) => {
+    calls.push([cmd, args]);
+    return cmd === 'get_layout' ? layout : null;
+  });
+  const { container } = render(<Dock />);
+  await waitFor(() => expect(order(container)).toEqual([...DEFAULT_LAYOUT]));
+  observers.forEach((fire) => fire()); // the tiles' arrival resizes the dock
+  expect(calls.filter(([c]) => c === 'set_dock_content_width')).toEqual([['set_dock_content_width', { width: 812 }]]);
+});
+
 test('mock mode uses the default layout without asking Rust', () => {
   const { container } = render(<Dock mockData={{ battery }} />);
   expect(order(container)).toEqual([...DEFAULT_LAYOUT]);
