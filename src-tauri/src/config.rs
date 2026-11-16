@@ -148,7 +148,7 @@ impl Config {
                 return Config::default();
             }
         };
-        match serde_json::from_str::<Config>(&text) {
+        match Self::parse(&text) {
             Ok(c) => c,
             Err(e) => {
                 tracing::error!("config.json invalid ({e}); using defaults");
@@ -165,11 +165,17 @@ impl Config {
         match std::fs::read_to_string(dir.join("config.json")) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfigRead::Missing,
             Err(e) => ConfigRead::Unreadable(format!("read: {e}")),
-            Ok(text) => match serde_json::from_str::<Config>(&text) {
+            Ok(text) => match Self::parse(&text) {
                 Ok(c) => ConfigRead::Loaded(c),
                 Err(e) => ConfigRead::Unreadable(format!("parse: {e}")),
             },
         }
+    }
+
+    /// Parses `config.json`'s text, ignoring a leading UTF-8 BOM: Notepad saves one, and a config
+    /// set aside for it would lose the user's pins and settings.
+    fn parse(text: &str) -> serde_json::Result<Config> {
+        serde_json::from_str(text.strip_prefix('\u{FEFF}').unwrap_or(text))
     }
 
     fn set_aside(dir: &Path) {
@@ -330,6 +336,24 @@ mod tests {
             Some(SavedTaskbar { was_autohide: true, hidden_by_us: true, clean_shutdown: false, pid: 0 })
         );
         assert!(!d.path().join("config.json.bad").exists());
+    }
+    // Task 17c F3: Notepad (and PowerShell 5.1's `Set-Content -Encoding utf8`) save UTF-8 with a
+    // BOM. Treating that as invalid reset the user's config to defaults (pins lost, and the
+    // first-run launch-at-login registered again).
+    #[test]
+    fn a_config_saved_with_a_utf8_bom_loads_with_its_values() {
+        let d = tempdir().unwrap();
+        let mut c = Config::default();
+        c.pinned.push(PinnedApp { id: "a".into(), name: "A".into(), target: LaunchTarget::Path(r"C:\A.exe".into()) });
+        c.pins_seeded = true;
+        c.launch_at_login_initialized = true;
+        c.taskbar_mode = TaskbarMode::AutoHide;
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend(serde_json::to_vec_pretty(&c).unwrap());
+        fs::write(d.path().join("config.json"), &bytes).unwrap();
+        assert_eq!(Config::load(d.path()), c);
+        assert!(!d.path().join("config.json.bad").exists());
+        assert!(matches!(Config::read(d.path()), ConfigRead::Loaded(r) if r == c), "the watchdog reads it too");
     }
     #[test]
     fn read_reports_missing_loaded_and_unreadable_without_side_effects() {
