@@ -1,0 +1,67 @@
+.claude {
+  width: 294px;
+  padding: 0 7px 0 6.5px;
+  display: flex;
+  align-items: center;
+}
+
+.glyph {
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  display: grid;
+  place-items: center;
+  background: var(--claude-orange);
+  color: var(--claude-glyph);
+}
+
+.sparkle {
+  width: 30px;
+  height: 30px;
+}
+
+/* label | bar | reset | value — three rows: Session, Weekly, model. */
+.grid {
+  flex: 1;
+  margin-left: 9px;
+  display: grid;
+  grid-template-columns: 68px 81px 36px 1fr;
+  grid-auto-rows: 15.25px;
+  align-items: center;
+}
+
+.label {
+  font: 700 10px/15px var(--font-text);
+}
+
+.bar {
+  position: relative;
+  height: 3px;
+  border-radius: 1.5px;
+  background: rgb(255 255 255 / 0.16);
+  overflow: hidden;
+}
+
+.barFill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 1.5px;
+  background: var(--usage-green);
+}
+
+.meta {
+  justify-self: end;
+  font: 400 9px/15px var(--font-text);
+  color: var(--text-3);
+}
+
+/* "most used" has no bar beside it, so it may run into the bar column. */
+.wide {
+  grid-column: 2 / 4;
+}
+
+.value {
+  justify-self: end;
+  font: 700 11px/15px var(--font-text);
+}

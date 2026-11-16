@@ -1,0 +1,51 @@
+.screen {
+  width: 204px;
+  padding: 0 11px 0 16px;
+  display: flex;
+  align-items: center;
+}
+
+.watch {
+  flex: none;
+  width: 19px;
+  height: 26px;
+}
+
+.text {
+  margin-left: 18px;
+  margin-top: -3px;
+  display: flex;
+  flex-direction: column;
+}
+
+.label {
+  font: 600 10px/13px var(--font-text);
+  color: var(--text-2);
+}
+
+.value {
+  font: 700 18px/20px var(--font-display);
+}
+
+/* 24 hourly bars on a faint baseline. */
+.bars {
+  margin-left: auto;
+  align-self: flex-end;
+  margin-bottom: 15px;
+  width: 60px;
+  height: 17px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  border-bottom: 1px solid rgb(255 255 255 / 0.22);
+}
+
+.bar {
+  width: 1.5px;
+  border-radius: 0.75px 0.75px 0 0;
+  background: #2e8ae8;
+}
+
+.bar[data-current] {
+  background: #6cb2ff;
+}

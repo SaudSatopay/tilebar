@@ -1,10 +1,13 @@
-import { renderHook, waitFor, act } from '@testing-library/react';
+import { cleanup, renderHook, waitFor, act } from '@testing-library/react';
 import { mockIPC, clearMocks } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { afterEach, expect, test } from 'vitest';
 import { useWidgetState } from './useWidgetState';
 
-afterEach(() => clearMocks());
+afterEach(() => {
+  cleanup(); // unmount (and unlisten) while the IPC mocks still exist
+  clearMocks();
+});
 
 test('returns the snapshot, then updates on emitted events', async () => {
   mockIPC(

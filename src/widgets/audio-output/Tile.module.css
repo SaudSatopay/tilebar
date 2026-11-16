@@ -1,0 +1,76 @@
+.audio {
+  width: 204px;
+  padding: 6px 9px 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.top {
+  height: 16px;
+  padding-left: 2.5px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.icon {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.07);
+  display: grid;
+  place-items: center;
+  color: rgb(255 255 255 / 0.5);
+}
+
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font: 700 11px/16px var(--font-text);
+}
+
+.pct {
+  flex: none;
+  font: 600 10px/16px var(--font-text);
+  color: var(--text-2);
+}
+
+/* Slider: the blue fill is a pill that always contains the knob. */
+.track {
+  --knob: 15px;
+  --inset: 2.5px;
+  --inset-x: 1px;
+  position: relative;
+  margin-top: 7.75px;
+  height: 20px;
+  border-radius: 10px;
+  background: rgb(255 255 255 / 0.13);
+}
+
+.fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: calc(var(--level) * (100% - var(--knob) - 2 * var(--inset-x)) + var(--knob) + var(--inset-x) + var(--inset));
+  border-radius: 10px;
+  background: var(--accent);
+}
+
+.knob {
+  position: absolute;
+  top: var(--inset);
+  left: calc(var(--level) * (100% - var(--knob) - 2 * var(--inset-x)) + var(--inset-x));
+  width: var(--knob);
+  height: var(--knob);
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 0.5px 2px rgb(0 0 0 / 0.25);
+}
+
+.muted .fill {
+  background: rgb(255 255 255 / 0.32);
+}

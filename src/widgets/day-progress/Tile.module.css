@@ -1,0 +1,38 @@
+.day {
+  width: 135px;
+  padding: 4px 11px 0;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(10, 9px);
+  gap: 2.5px;
+}
+
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: rgb(255 255 255 / 0.16);
+}
+
+.dot[data-dot="on"] {
+  background: #fff;
+}
+
+.foot {
+  margin-top: 3px;
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  line-height: 14px;
+}
+
+.date {
+  font: 600 9px/14px var(--font-text);
+  color: var(--text-2);
+}
+
+.pct {
+  font: 700 9.5px/14px var(--font-text);
+}
