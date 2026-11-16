@@ -201,10 +201,18 @@ pub fn hand_back_foreground(app: &AppHandle, still_ours: impl Fn(isize) -> bool 
     let Some(previous) = apps.last_foreground() else { return };
     on_activation_thread(move || {
         let fg = unsafe { GetForegroundWindow() };
-        if still_ours(fg.0 as isize) {
+        let minimized = || unsafe { IsIconic(HWND(previous as _)) }.as_bool();
+        if should_hand_back(still_ours(fg.0 as isize), minimized) {
             activate(previous);
         }
     });
+}
+
+/// Whether [`hand_back_foreground`] gives the foreground back: only while it is `still_ours`
+/// (the user hasn't clicked another window since) and the previous window isn't `minimized`,
+/// which activating would restore.
+pub fn should_hand_back(still_ours: bool, minimized: impl FnOnce() -> bool) -> bool {
+    still_ours && !minimized()
 }
 
 /// Runs a foreground switch on a short-lived thread of its own, never on the shell message
@@ -491,6 +499,15 @@ mod tests {
         assert_eq!(activation_target(2, 70, enabled, |h| h != 70, first_owned), 2);
         assert_eq!(activation_target(2, 2, enabled, |_| true, first_owned), 2);
         assert_eq!(activation_target(2, 0, enabled, |_| true, first_owned), 2);
+    }
+
+    // Task 17c F4: the hand-back must never un-minimize the window it hands back to.
+    #[test]
+    fn the_hand_back_skips_a_minimized_previous_window() {
+        assert!(should_hand_back(true, || false));
+        assert!(!should_hand_back(true, || true), "activating it would restore what the user minimized");
+        // The user clicked another window meanwhile: nothing to hand back, nothing to probe.
+        assert!(!should_hand_back(false, || panic!("probed IsIconic without a hand-back")));
     }
 
     #[test]

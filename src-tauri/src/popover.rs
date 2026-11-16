@@ -106,12 +106,46 @@ pub fn anchor_to_screen(anchor: AnchorRect, origin: (i32, i32), scale: f64) -> R
 const BLUR_TOGGLE_WINDOW: Duration = Duration::from_millis(500);
 
 /// The widget whose popover last hid on focus loss, and when.
-static LAST_BLUR: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+static LAST_BLUR: Mutex<LastBlur> = Mutex::new(LastBlur(None));
+
+fn last_blur() -> MutexGuard<'static, LastBlur> {
+    LAST_BLUR.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Whether a click on `widget`'s tile should leave the popover closed: `last_blur` (the widget
 /// that last hid on focus loss, and how long ago) says this click's own press just closed it.
 pub fn closed_by_this_click(last_blur: Option<(&str, Duration)>, widget: &str) -> bool {
     matches!(last_blur, Some((w, ago)) if w == widget && ago <= BLUR_TOGGLE_WINDOW)
+}
+
+/// The popover's last hide on focus loss: which widget, and when ([`BLUR_TOGGLE_WINDOW`]).
+#[derive(Default)]
+struct LastBlur(Option<(String, Instant)>);
+
+impl LastBlur {
+    /// The popover showing `widget` hid on focus loss at `at`.
+    fn record(&mut self, widget: String, at: Instant) {
+        self.0 = Some((widget, at));
+    }
+
+    /// The popover was hidden by command (`hide_popover`: Esc, or a press on a tile without a
+    /// popover, which also takes its focus): no click that follows is the one that closed it.
+    fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    /// Whether a click on `widget`'s tile at `now` is the one whose press just closed the popover
+    /// ([`closed_by_this_click`]). Consumes the record.
+    fn closes(&mut self, widget: &str, now: Instant) -> bool {
+        let last = self.0.take();
+        closed_by_this_click(last.as_ref().map(|(w, at)| (w.as_str(), now.saturating_duration_since(*at))), widget)
+    }
+}
+
+/// Whether the foreground window `fg` is the dock (`dock`: its HWND, 0 when unknown). No
+/// foreground window (0) is never the dock.
+pub fn is_dock(fg: isize, dock: isize) -> bool {
+    dock != 0 && fg == dock
 }
 
 /// The popover's extended style: tao's, with the dock's Alt+Tab bits
@@ -210,7 +244,7 @@ pub fn setup(app: &App) {
     popover.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
             if let Some(widget) = hide(&handle) {
-                *LAST_BLUR.lock().unwrap_or_else(PoisonError::into_inner) = Some((widget, Instant::now()));
+                last_blur().record(widget, Instant::now());
             }
         }
     });
@@ -227,8 +261,7 @@ pub fn show_popover(app: AppHandle, widget: String, anchor: AnchorRect) {
 }
 
 fn show(app: &AppHandle, widget: String, anchor: AnchorRect) -> anyhow::Result<()> {
-    let blur = LAST_BLUR.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if closed_by_this_click(blur.as_ref().map(|(w, at)| (w.as_str(), at.elapsed())), &widget) {
+    if last_blur().closes(&widget, Instant::now()) {
         return Ok(());
     }
     let visible = match current().as_ref() {
@@ -308,8 +341,13 @@ pub fn set_popover_content_size(app: AppHandle, widget: String, width: f64, heig
 }
 
 /// Hides the popover. A no-op when it is already hidden.
+///
+/// A press on a tile without a popover takes the popover's focus too, so its focus-loss hide may
+/// already have recorded a blur; forget it, or a click on the popover's tile within
+/// [`BLUR_TOGGLE_WINDOW`] would be swallowed instead of reopening it.
 #[tauri::command]
 pub fn hide_popover(app: AppHandle) {
+    last_blur().forget();
     hide(&app);
 }
 
@@ -326,7 +364,7 @@ fn hide(app: &AppHandle) -> Option<String> {
         }
     }
     let dock = dock_window::hwnd().0 as isize;
-    apps::actions::hand_back_foreground(app, move |fg| fg == dock);
+    apps::actions::hand_back_foreground(app, move |fg| is_dock(fg, dock));
     Some(widget)
 }
 
@@ -391,6 +429,31 @@ mod tests {
         assert!(!closed_by_this_click(Some(("now-playing", ms(501))), "now-playing"));
         assert!(!closed_by_this_click(Some(("now-playing", ms(120))), "screen-time"));
         assert!(!closed_by_this_click(None, "now-playing"));
+    }
+    // Task 17c F4.
+    #[test]
+    fn a_hide_by_command_forgets_the_blur_so_a_quick_click_reopens() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // Focus loss alone (a press on the popover's own tile): its click is the closing click.
+        let mut blur = LastBlur::default();
+        blur.record("now-playing".into(), t0);
+        assert!(blur.closes("now-playing", t0 + ms(120)));
+        assert!(!blur.closes("now-playing", t0 + ms(200)), "used up by that click");
+        // A press on a tile without a popover: focus loss, then hide_popover. A click on the
+        // popover's tile 300 ms later is a reopen.
+        blur.record("now-playing".into(), t0);
+        blur.forget();
+        assert!(!blur.closes("now-playing", t0 + ms(300)));
+    }
+    #[test]
+    fn no_foreground_window_is_never_the_dock() {
+        assert!(is_dock(0x1234, 0x1234));
+        assert!(!is_dock(0x5678, 0x1234));
+        // The dock's HWND isn't known yet (0) and nothing is in front (0): not the dock, so no
+        // hand-back.
+        assert!(!is_dock(0, 0));
+        assert!(!is_dock(0x1234, 0));
     }
     #[test]
     fn content_size_rounds_up_to_whole_pixels() {
