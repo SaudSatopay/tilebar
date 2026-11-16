@@ -97,6 +97,7 @@ pub fn run() {
         .manage(snapshots.clone())
         .manage(services::Paused(paused.clone()))
         .manage(claude.clone())
+        .manage(weather.clone())
         .manage(Mutex::new(cfg.clone()))
         .invoke_handler(tauri::generate_handler![
             emit::snapshot,

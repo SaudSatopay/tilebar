@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
-use tauri::Manager;
+use tauri::{Listener, Manager};
 use ts_rs::TS;
 
 use super::{Service, ServiceCtx};
@@ -25,8 +25,6 @@ const EVENT: &str = "widget:weather";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 /// Waits after consecutive failures: 1 min, then 5 min, then 30 min (and 30 min from there on).
 const BACKOFF: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(5 * 60), Duration::from_secs(30 * 60)];
-/// Longest the loop sleeps, so a changed city or unit in Settings shows up promptly.
-const CONFIG_CHECK: Duration = Duration::from_secs(15);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// `PBT_APMRESUMEAUTOMATIC`.
 const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
@@ -227,13 +225,28 @@ pub async fn search_city(q: String) -> Result<Vec<City>, String> {
 // `Stop` is only sent from `Service::stop`, which nothing calls yet (no shutdown path exists).
 #[allow(dead_code)]
 enum Msg {
+    /// Refresh even if not due (sleep resume). Held until it can run (not while paused).
     Refresh,
+    /// Something may have changed (settings, unpause): re-check; refreshes only if due or the
+    /// inputs differ.
+    Wake,
     Stop,
 }
 
 #[derive(Default)]
 pub struct WeatherService {
     tx: Mutex<Option<Sender<Msg>>>,
+}
+
+impl WeatherService {
+    /// Asks the loop to re-check now. Settings calls this after updating the managed config;
+    /// the loop only goes to the network if the city or unit really changed.
+    #[allow(dead_code)] // Task 16 (update_settings) is the caller
+    pub fn notify(&self) {
+        if let Some(tx) = self.tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            let _ = tx.send(Msg::Wake);
+        }
+    }
 }
 
 impl Service for WeatherService {
@@ -254,6 +267,12 @@ impl Service for WeatherService {
                 }
             }
         })?;
+        // The fullscreen watcher emits "dock:state" right after it flips `paused`, so a refresh
+        // that came due (or a change made) while paused runs as soon as the dock is back.
+        let wake = tx.clone();
+        ctx.app.listen("dock:state", move |_| {
+            let _ = wake.send(Msg::Wake);
+        });
         std::thread::Builder::new().name("weather".into()).spawn(move || run_loop(ctx, rx))?;
         *self.tx.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
         Ok(())
@@ -279,33 +298,47 @@ fn current_inputs(ctx: &ServiceCtx, region_unit: TempUnit) -> Inputs {
     Inputs { city: cfg.weather.city.clone(), unit: cfg.weather.unit.unwrap_or(region_unit) }
 }
 
+/// Whether a refresh runs now. Nothing at all runs while paused (no geolocation, no HTTP);
+/// otherwise a forced one, a changed input or a due timer does.
+fn should_refresh(paused: bool, forced: bool, changed: bool, due: bool) -> bool {
+    !paused && (forced || changed || due)
+}
+
 fn run_loop(ctx: ServiceCtx, rx: Receiver<Msg>) {
     platform::init_thread();
     let region_unit = default_unit(&platform::region());
     let emitter = ChangeEmitter::new(ctx.app.clone(), EVENT, ctx.snapshots.clone());
     let mut state = WeatherState::empty(WeatherStatus::NoLocation, region_unit);
     let mut refresher = Refresher::default();
+    // Set only when a refresh ran, so a change made while paused still counts as one later.
     let mut last_inputs: Option<Inputs> = None;
     let mut due = Instant::now();
     let mut forced = false;
     loop {
-        let inputs = current_inputs(&ctx, region_unit);
-        let changed = last_inputs.as_ref() != Some(&inputs);
-        let paused = ctx.paused.load(Ordering::Relaxed);
-        if changed || forced || (Instant::now() >= due && !paused) {
-            let location = resolve_location(inputs.city.as_ref(), platform::geolocate);
-            let (next, wait) = refresher.refresh(location, inputs.unit, &HttpFetcher, &state);
-            state = next;
-            emitter.emit(state.clone());
-            last_inputs = Some(inputs);
-            due = Instant::now() + wait;
+        let paused = ctx.paused.load(Ordering::Acquire);
+        if !paused {
+            let inputs = current_inputs(&ctx, region_unit);
+            let changed = last_inputs.as_ref() != Some(&inputs);
+            if should_refresh(paused, forced, changed, Instant::now() >= due) {
+                let location = resolve_location(inputs.city.as_ref(), platform::geolocate);
+                let (next, wait) = refresher.refresh(location, inputs.unit, &HttpFetcher, &state);
+                state = next;
+                emitter.emit(state.clone());
+                last_inputs = Some(inputs);
+                due = Instant::now() + wait;
+                forced = false;
+            }
         }
-        forced = false;
-        let sleep = due.saturating_duration_since(Instant::now()).min(CONFIG_CHECK).max(Duration::from_secs(1));
-        match rx.recv_timeout(sleep) {
+        // Paused: nothing is due, so block until a message (unpause, settings, resume).
+        let msg = if paused {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(due.saturating_duration_since(Instant::now()))
+        };
+        match msg {
             Ok(Msg::Refresh) => forced = true,
+            Ok(Msg::Wake) | Err(RecvTimeoutError::Timeout) => {}
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-            Err(RecvTimeoutError::Timeout) => {}
         }
     }
 }
@@ -526,6 +559,19 @@ mod tests {
         assert_eq!(search_city_with(&f, "riy").unwrap().len(), 2);
         assert!(search_city_with(&f, "   ").unwrap().is_empty());
         assert!(search_city_with(&f, "x").is_err());
+    }
+
+    #[test]
+    fn refresh_decision() {
+        // Paused blocks everything, however much is pending.
+        assert!(!should_refresh(true, true, true, true));
+        assert!(!should_refresh(true, false, true, false));
+        assert!(!should_refresh(true, true, false, false));
+        // Unpaused: any one reason is enough, none is not.
+        assert!(should_refresh(false, true, false, false));
+        assert!(should_refresh(false, false, true, false));
+        assert!(should_refresh(false, false, false, true));
+        assert!(!should_refresh(false, false, false, false));
     }
 
     #[test]
