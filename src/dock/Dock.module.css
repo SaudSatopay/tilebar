@@ -22,3 +22,11 @@
 .slot {
   display: contents;
 }
+
+/* Start alone, when every tile renders nothing; spaced like the apps section's Start. */
+.fallback {
+  display: flex;
+  align-items: center;
+  height: var(--tile-height);
+  padding: 0 5px;
+}

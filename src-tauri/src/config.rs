@@ -117,6 +117,23 @@ impl Config {
             .collect()
     }
 
+    /// The layout the dock renders and services start from: the known widget ids of `layout`
+    /// (the default layout's), in order, each once; the default layout when it names none.
+    pub fn effective_layout(&self) -> Vec<String> {
+        let known = Config::default_layout();
+        let mut out: Vec<String> = Vec::new();
+        for id in &self.layout {
+            if known.contains(id) && !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+        if out.is_empty() {
+            tracing::warn!("config.layout {:?} names no known widget; using the default layout", self.layout);
+            return known;
+        }
+        out
+    }
+
     /// Loads `config.json` from `dir`. A missing file gives defaults silently. Any
     /// other failure (unreadable or unparseable) is logged and the file is moved to
     /// `config.json.bad` so the next `save` can never destroy it; defaults are used.
@@ -197,6 +214,29 @@ mod tests {
             Config::default_layout(),
             vec!["battery", "now-playing", "audio-output", "quick-toggles", "day-progress", "apps", "screen-time", "claude-usage", "clock-weather"]
         );
+    }
+    // Task 17c F2: get_layout and start_for_layout share one layout, so the dock's fallback has
+    // live services behind it.
+    fn with_layout(ids: &[&str]) -> Config {
+        Config { layout: ids.iter().map(|s| s.to_string()).collect(), ..Config::default() }
+    }
+    #[test]
+    fn effective_layout_keeps_the_known_ids_in_order() {
+        assert_eq!(with_layout(&["clock-weather", "apps", "battery"]).effective_layout(), vec!["clock-weather", "apps", "battery"]);
+        assert_eq!(Config::default().effective_layout(), Config::default_layout());
+    }
+    #[test]
+    fn effective_layout_drops_unknown_and_repeated_ids() {
+        assert_eq!(
+            with_layout(&["apps", "no-such-widget", "toString", "apps", "clock-weather"]).effective_layout(),
+            vec!["apps", "clock-weather"]
+        );
+    }
+    #[test]
+    fn a_layout_with_no_known_widget_falls_back_to_the_default() {
+        for ids in [&[][..], &["no-such-widget"][..], &["Apps", " apps"][..]] {
+            assert_eq!(with_layout(ids).effective_layout(), Config::default_layout(), "{ids:?}");
+        }
     }
     #[test]
     fn load_missing_file_gives_defaults() {

@@ -13,15 +13,7 @@ export function Tile({ data }: { data: AppsState | undefined }) {
   const items = data?.items ?? [];
   return (
     <div className={s.apps} data-state={data ? undefined : 'placeholder'}>
-      <button
-        type="button"
-        className={`${t.bare} ${s.start}`}
-        aria-label="Start"
-        title="Start"
-        onClick={() => cmd.startMenu().catch(warn('start_menu'))}
-      >
-        <StartGlyph />
-      </button>
+      <StartButton />
       {items.length > 0 && (
         <div className={s.scroller} data-apps-scroll="" onWheel={scrollSideways}>
           {items.map((item) => (
@@ -30,6 +22,21 @@ export function Tile({ data }: { data: AppsState | undefined }) {
         </div>
       )}
     </div>
+  );
+}
+
+/** Toggles the Start menu. Also the dock's fallback when no tile renders anything. */
+export function StartButton() {
+  return (
+    <button
+      type="button"
+      className={`${t.bare} ${s.start}`}
+      aria-label="Start"
+      title="Start"
+      onClick={() => cmd.startMenu().catch(warn('start_menu'))}
+    >
+      <StartGlyph />
+    </button>
   );
 }
 

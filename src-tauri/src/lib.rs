@@ -157,7 +157,8 @@ pub fn run() {
                 Arc::new(services::radios::RadiosService),
                 Arc::new(services::screentime::ScreenTimeService),
             ];
-            services::start_for_layout(&cfg.layout, &all, &ctx);
+            // The same layout `get_layout` gives the dock, fallback included.
+            services::start_for_layout(&cfg.effective_layout(), &all, &ctx);
             Ok(())
         })
         .build(tauri::generate_context!())

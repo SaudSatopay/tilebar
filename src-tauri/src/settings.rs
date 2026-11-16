@@ -214,11 +214,12 @@ pub fn get_settings(cfg: tauri::State<'_, Mutex<Config>>) -> SettingsView {
     view_of(&cfg, weather::region_default_unit())
 }
 
-/// `config.layout`: the ordered widget ids the dock renders. The same list decides which
-/// services run (`services::start_for_layout`), so the two can't drift (spec §8).
+/// The ordered widget ids the dock renders: [`Config::effective_layout`], i.e. `config.layout`'s
+/// known ids or the default layout. The same list decides which services run
+/// (`services::start_for_layout`), so the two can't drift (spec §8), fallback included.
 #[tauri::command]
 pub fn get_layout(cfg: tauri::State<'_, Mutex<Config>>) -> Vec<String> {
-    cfg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).layout.clone()
+    cfg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).effective_layout()
 }
 
 /// Applies `patch` and returns the settings as they now are (also after a failure the UI can

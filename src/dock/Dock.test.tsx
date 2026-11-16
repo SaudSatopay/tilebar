@@ -1,4 +1,5 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { battery, nowPlaying } from '../test/fixtures';
@@ -154,6 +155,74 @@ test('a PC without a battery shows no battery tile once Rust reports present: fa
   const slot = container.querySelector('[data-widget="battery"]');
   expect(slot?.querySelector('[data-state="placeholder"]')).not.toBeNull();
   await waitFor(() => expect(slot).toBeEmptyDOMElement());
+});
+
+// Task 17c F2: a layout whose tiles all render nothing (a battery-only layout on a desktop PC)
+// must not leave an empty glass strip with no Start button and no menu target.
+test('when every tile renders nothing, the dock shows a Start button and reports that width', async () => {
+  let width = 70;
+  const observers: Array<() => void> = [];
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(private cb: ResizeObserverCallback) {}
+      observe(target: Element) {
+        const fire = () =>
+          this.cb(
+            [{ target, borderBoxSize: [{ inlineSize: width, blockSize: 60 }] } as unknown as ResizeObserverEntry],
+            this as unknown as ResizeObserver,
+          );
+        observers.push(fire);
+        fire();
+      }
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  mockIPC(
+    (cmd, args) => {
+      calls.push([cmd, args]);
+      return cmd === 'snapshot' ? { present: false, percent: 0, charging: false } : null;
+    },
+    { shouldMockEvents: true },
+  );
+  const widths = () => calls.filter(([c]) => c === 'set_dock_content_width').map(([, a]) => a);
+  const fire = (w: number) => {
+    width = w;
+    observers.forEach((f) => f());
+  };
+  const { container } = render(<Dock layout={['battery']} />);
+  const slot = container.querySelector('[data-widget="battery"]');
+  await waitFor(() => expect(slot).toBeEmptyDOMElement());
+  expect(screen.queryByRole('button', { name: 'Start' })).toBeNull();
+
+  fire(10); // the dock shrank to its padding: no width for an empty strip...
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Start' })).toBeInTheDocument());
+  expect(widths()).toEqual([{ width: 70 }]);
+  fire(51); // ...but the Start button's
+  expect(widths()).toEqual([{ width: 70 }, { width: 51 }]);
+
+  // It is still the dock: right-click pops the dock menu, and Start opens Start.
+  fireEvent.contextMenu(screen.getByRole('button', { name: 'Start' }));
+  await waitFor(() => expect(calls.map(([c]) => c)).toContain('show_dock_menu'));
+  fireEvent.click(screen.getByRole('button', { name: 'Start' }));
+  expect(calls.map(([c]) => c)).toContain('start_menu');
+
+  // A tile that renders again replaces the fallback.
+  await act(() => emit('widget:battery', { present: true, percent: 80, charging: false }));
+  fire(70);
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Start' })).toBeNull());
+  expect(screen.getByText('80')).toBeInTheDocument();
+});
+
+test('a layout whose tiles render nothing from the start still gets the Start button', async () => {
+  // Nothing resizes the dock (it was padding-only before and after the layout), so the check
+  // can't wait for the resize observer.
+  const { container } = render(
+    <Dock layout={['battery']} mockData={{ battery: { present: false, percent: 0, charging: false } }} />,
+  );
+  expect(container.querySelector('[data-widget="battery"]')).toBeEmptyDOMElement();
+  expect(screen.getByRole('button', { name: 'Start' })).toBeInTheDocument();
 });
 
 test('mock data replaces IPC for every tile', async () => {

@@ -10,6 +10,7 @@ import {
 import { cmd } from '../lib/ipc';
 import { withMenu } from '../lib/menuLock';
 import { useWidgetState } from '../lib/useWidgetState';
+import { StartButton } from '../widgets/apps/Tile';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import type { WidgetDef } from '../widgets/types';
 import styles from './Dock.module.css';
@@ -26,9 +27,9 @@ function dockMaxWidth(): number | undefined {
 
 interface DockProps {
   /**
-   * Ordered widget ids; unknown ids are skipped. Omitted: `config.layout` from Rust (the list it
-   * starts services from), or the default layout if that can't be read, names no known widget,
-   * or in mock mode.
+   * Ordered widget ids; unknown ids are skipped. Omitted: the layout from Rust (`get_layout`, the
+   * list it starts services from: `config.layout`'s known ids or the default layout), or the
+   * default layout if that can't be read, names no known widget, or in mock mode.
    */
   layout?: readonly string[];
   /** Dev-only mock payloads keyed by widget id; replaces IPC for every tile. */
@@ -36,6 +37,12 @@ interface DockProps {
 }
 
 const known = (id: string) => Object.prototype.hasOwnProperty.call(registry, id);
+
+/** Whether the dock has tile slots and every one of them rendered nothing (a hidden battery). */
+function noTileRendered(dock: Element): boolean {
+  const slots = [...dock.children].filter((c) => c.hasAttribute('data-widget'));
+  return slots.length > 0 && slots.every((slot) => slot.childElementCount === 0);
+}
 
 /**
  * `ids` from Rust, or the default layout when they aren't a list or name no known widget: a dock
@@ -75,6 +82,14 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [maxWidth, setMaxWidth] = useState(dockMaxWidth);
   const layout = useLayout(fixed ?? (mockData ? DEFAULT_LAYOUT : undefined));
+  // Every tile rendered nothing: show a Start button rather than an empty glass strip, so the
+  // dock keeps Start and a target for its right-click menu (Restore taskbar & quit).
+  const [bare, setBare] = useState(false);
+
+  // Tiles that render nothing from the start don't resize the dock, so check once laid out too.
+  useLayoutEffect(() => {
+    if (layout && ref.current) setBare(noTileRendered(ref.current));
+  }, [layout]);
 
   // DPI changes resize the window; Chromium also fires `change` on the screen itself.
   useEffect(() => {
@@ -96,6 +111,11 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
     const ro = new ResizeObserver((entries) => {
       // Still waiting for the layout: don't shrink the window to the empty dock first.
       if (el.childElementCount === 0) return;
+      // A tile appearing or disappearing resizes the dock.
+      const empty = noTileRendered(el);
+      setBare(empty);
+      // Nothing rendered yet: wait for the Start fallback rather than size to the bare padding.
+      if (empty && !el.querySelector('[data-dock-fallback]')) return;
       const box = entries[entries.length - 1]?.borderBoxSize?.[0];
       const width = Math.ceil(box ? box.inlineSize : el.getBoundingClientRect().width);
       if (width <= 0 || width === last) return;
@@ -119,6 +139,11 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
       {defs.map((def) => (
         <TileSlot key={def.id} def={def} mockData={mockData} />
       ))}
+      {bare && (
+        <div className={styles.fallback} data-dock-fallback="">
+          <StartButton />
+        </div>
+      )}
     </div>
   );
 }
