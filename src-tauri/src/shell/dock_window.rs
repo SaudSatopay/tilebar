@@ -18,8 +18,8 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST,
     STYLESTRUCT, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_DESTROY, WM_NCDESTROY, WM_STYLECHANGING, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_DESTROY, WM_DPICHANGED, WM_NCDESTROY, WM_STYLECHANGING,
+    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use super::appbar::{APPBAR, APPBAR_CALLBACK};
@@ -120,6 +120,14 @@ unsafe extern "system" fn subclass_proc(
                 msgwindow::broadcast(ShellMsg::AppBarPosChanged);
             }
             return LRESULT(0);
+        }
+        // tao resizes the dock to Windows' suggested rect while handling this, after Tauri's
+        // ScaleFactorChanged (lib.rs) already requested a reposition. Request one more once tao
+        // is done, so the last placement is always `dock_rect` for the new scale.
+        WM_DPICHANGED => {
+            let result = unsafe { DefSubclassProc(hwnd, msg, wp, lp) };
+            super::appbar::request_reposition();
+            return result;
         }
         // Give the band back while the HWND is still valid; RunEvent::Exit comes after this.
         WM_DESTROY => APPBAR.unregister(),

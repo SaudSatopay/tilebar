@@ -5,6 +5,7 @@
 //! It must be a hidden top-level window (`WS_POPUP`, never shown), not a message-only
 //! (`HWND_MESSAGE`) one: message-only windows never receive `TaskbarCreated` (spec §14).
 
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -49,12 +50,40 @@ pub enum ShellMsg {
 
 /// Private: run one coalesced AppBar reposition (see `appbar::request_reposition`).
 pub(super) const WM_REPOSITION: u32 = WM_APP + 2;
-/// Private: run a boxed closure (`lParam`) on this thread (see [`run_on_msg_thread`]).
+/// Private wake-up: drain [`JOBS`] (see [`run_on_msg_thread`]). It carries no payload.
 const WM_RUN: u32 = WM_APP + 3;
 
-/// What `run_on_msg_thread` boxes again so a thin pointer fits in `lParam`.
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Jobs for [`run_on_msg_thread`]. They never leave the process: `WM_RUN` is only a wake-up, so
+/// a stray `WM_APP + 3` from another process (this is a findable top-level window that also
+/// gets every `HWND_BROADCAST`) just drains an empty queue.
+struct JobQueue(Mutex<VecDeque<Job>>);
+
+impl JobQueue {
+    const fn new() -> Self {
+        JobQueue(Mutex::new(VecDeque::new()))
+    }
+
+    fn push(&self, job: Job) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push_back(job);
+    }
+
+    /// Runs every queued job in FIFO order, including ones queued meanwhile, each under
+    /// [`guarded`]. The lock is released while a job runs, so a job may queue more jobs.
+    fn drain(&self) {
+        loop {
+            let next = self.0.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+            match next {
+                Some(job) => guarded("run_on_msg_thread job", job),
+                None => break,
+            }
+        }
+    }
+}
+
+static JOBS: JobQueue = JobQueue::new();
+static END_SESSION_HANDLER: OnceLock<fn()> = OnceLock::new();
 static SUBSCRIBERS: Mutex<Vec<Sender<ShellMsg>>> = Mutex::new(Vec::new());
 static MSG_HWND: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -96,21 +125,35 @@ pub fn msg_hwnd() -> isize {
     MSG_HWND.load(Ordering::Acquire)
 }
 
-/// Runs `f` on the message thread (which owns the WinEvent hooks). Returns at once; `f` runs
-/// after the messages already queued. If the thread isn't running, `f` is dropped unrun.
+/// Runs `f` on the message thread (which owns the WinEvent hooks). Returns at once; jobs run
+/// in the order they were queued. If the thread isn't running, `f` is dropped unrun.
 pub fn run_on_msg_thread(f: Box<dyn FnOnce() + Send>) {
-    let raw = Box::into_raw(Box::new(f));
-    if !post(WM_RUN, raw as isize) {
-        // SAFETY: the message was not queued, so ownership never left this function.
-        drop(unsafe { Box::from_raw(raw) });
+    if msg_hwnd() == 0 {
         tracing::warn!("run_on_msg_thread: message window not running, job dropped");
+        return;
+    }
+    JOBS.push(f);
+    if !post(WM_RUN) {
+        tracing::warn!("run_on_msg_thread: PostMessageW failed; the job runs at the next wake-up");
     }
 }
 
-/// Posts `msg` to the message window. False if it isn't running or the post failed.
-pub(super) fn post(msg: u32, lparam: isize) -> bool {
+/// Registers the function run inline on the message thread when the session ends
+/// (`WM_ENDSESSION` with wParam TRUE), before `ShellMsg::EndSession` is broadcast. Windows may
+/// end the process as soon as that message returns, so this is the one place where shutdown
+/// work is sure to finish (subscribers and [`run_on_msg_thread`] jobs may never run). Keep it
+/// short and never wait on a thread that could be waiting on this one. A panic is caught and
+/// logged. Only the first registration counts.
+pub fn set_end_session_handler(f: fn()) {
+    if END_SESSION_HANDLER.set(f).is_err() {
+        tracing::warn!("set_end_session_handler: a handler is already registered; ignored");
+    }
+}
+
+/// Posts a payload-free `msg` to the message window. False if it isn't running or the post failed.
+pub(super) fn post(msg: u32) -> bool {
     let hwnd = msg_hwnd();
-    hwnd != 0 && unsafe { PostMessageW(Some(HWND(hwnd as _)), msg, WPARAM(0), LPARAM(lparam)) }.is_ok()
+    hwnd != 0 && unsafe { PostMessageW(Some(HWND(hwnd as _)), msg, WPARAM(0), LPARAM(0)) }.is_ok()
 }
 
 fn thread_main(ready: Sender<Result<isize, String>>) {
@@ -172,12 +215,23 @@ fn guarded(what: &str, f: impl FnOnce()) {
     }
 }
 
+/// The `WM_ENDSESSION` arm: when the session is really ending, run the registered handler inline
+/// (under [`guarded`]), then `notify` subscribers. wParam FALSE means another app cancelled the
+/// shutdown and the session goes on, so nothing runs.
+fn end_session(ending: bool, handler: Option<fn()>, notify: impl FnOnce()) {
+    if !ending {
+        return;
+    }
+    if let Some(handler) = handler {
+        guarded("end-session handler", handler);
+    }
+    notify();
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_RUN => {
-            // SAFETY: `run_on_msg_thread` posted a pointer from `Box::into_raw`; this is its only owner.
-            let job = unsafe { Box::from_raw(lp.0 as *mut Job) };
-            guarded("run_on_msg_thread job", job);
+            JOBS.drain();
             return LRESULT(0);
         }
         WM_REPOSITION => {
@@ -187,8 +241,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DISPLAYCHANGE => broadcast(ShellMsg::DisplayChanged),
         WM_POWERBROADCAST => broadcast(ShellMsg::Power(wp.0 as u32)),
         WM_WTSSESSION_CHANGE => broadcast(ShellMsg::Session(wp.0 as u32)),
-        // wParam FALSE means another app cancelled the shutdown: the session goes on.
-        WM_ENDSESSION if wp.0 != 0 => broadcast(ShellMsg::EndSession),
+        WM_ENDSESSION => end_session(wp.0 != 0, END_SESSION_HANDLER.get().copied(), || {
+            broadcast(ShellMsg::EndSession)
+        }),
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Acquire) => broadcast(ShellMsg::TaskbarCreated),
         m if m != 0 && m == SHELLHOOK.load(Ordering::Acquire) => broadcast(ShellMsg::ShellHook(wp.0 as u32, lp.0)),
         _ => {}
@@ -215,5 +270,75 @@ unsafe extern "system" fn win_event(
         }
         EVENT_SYSTEM_FOREGROUND => broadcast(ShellMsg::Foreground(hwnd.0 as isize)),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    #[test]
+    fn drain_runs_queued_jobs_once_in_order_and_a_stray_wakeup_is_a_no_op() {
+        let q = JobQueue::new();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        for i in 0..3 {
+            let log = log.clone();
+            q.push(Box::new(move || log.lock().unwrap().push(i)));
+        }
+        q.drain();
+        // A WM_RUN from another process carries nothing of ours: it only drains an empty queue.
+        q.drain();
+        assert_eq!(*log.lock().unwrap(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_job_can_queue_another_and_a_panicking_job_does_not_stop_the_rest() {
+        let q = Arc::new(JobQueue::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (q2, l2) = (q.clone(), log.clone());
+        q.push(Box::new(move || {
+            let l3 = l2.clone();
+            q2.push(Box::new(move || l3.lock().unwrap().push("nested")));
+            l2.lock().unwrap().push("outer");
+        }));
+        q.push(Box::new(|| panic!("job panics")));
+        let l4 = log.clone();
+        q.push(Box::new(move || l4.lock().unwrap().push("after panic")));
+        q.drain();
+        assert_eq!(*log.lock().unwrap(), vec!["outer", "after panic", "nested"]);
+    }
+
+    thread_local! {
+        static ORDER: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+    fn record(what: &'static str) {
+        ORDER.with(|o| o.borrow_mut().push(what));
+    }
+    fn recording_handler() {
+        record("handler");
+    }
+    fn panicking_handler() {
+        panic!("handler panics");
+    }
+
+    #[test]
+    fn end_session_runs_the_handler_inline_before_notifying() {
+        end_session(true, Some(recording_handler), || record("broadcast"));
+        assert_eq!(ORDER.with(|o| o.take()), vec!["handler", "broadcast"]);
+    }
+
+    #[test]
+    fn cancelled_end_session_runs_nothing() {
+        end_session(false, Some(recording_handler), || record("broadcast"));
+        assert!(ORDER.with(|o| o.take()).is_empty());
+    }
+
+    #[test]
+    fn end_session_notifies_without_a_handler_or_after_a_panicking_one() {
+        end_session(true, None, || record("broadcast"));
+        end_session(true, Some(panicking_handler), || record("broadcast"));
+        assert_eq!(ORDER.with(|o| o.take()), vec!["broadcast", "broadcast"]);
     }
 }

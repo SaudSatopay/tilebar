@@ -56,6 +56,8 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| match event {
+            // Fires inside tao's WM_DPICHANGED, before tao resizes the dock; the dock subclass
+            // requests another reposition after that resize.
             RunEvent::WindowEvent { label, event: WindowEvent::ScaleFactorChanged { .. }, .. }
                 if label == "dock" =>
             {

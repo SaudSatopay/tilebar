@@ -37,9 +37,9 @@ struct State {
     edge: Edge,
     registered: bool,
     content_width_dip: f64,
-    /// The band `granted_band` produced at the last `ABM_SETPOS`; a reposition that computes
-    /// the same band does nothing.
-    band: Option<Rect>,
+    /// The band `granted_band` produced at the last `ABM_SETPOS`, and the rect that call
+    /// reserved. A reposition that computes the same band skips `ABM_SETPOS`.
+    granted: Option<(Rect, Rect)>,
     /// Where the dock was last placed from: the monitor clipped to the reserved band, and the scale.
     area: Option<(Rect, f64)>,
 }
@@ -82,7 +82,7 @@ impl AppBar {
                 edge: Edge::Bottom,
                 registered: false,
                 content_width_dip: INITIAL_CONTENT_WIDTH_DIP,
-                band: None,
+                granted: None,
                 area: None,
             }),
         }
@@ -104,21 +104,23 @@ impl AppBar {
         s.hwnd = hwnd.0 as isize;
         s.edge = edge;
         s.registered = true;
-        s.band = None;
+        s.granted = None;
         ok
     }
 
     /// `ABM_QUERYPOS` → `granted_band` → `ABM_SETPOS` → place the dock in the reserved band.
-    /// Does nothing when the granted band equals the current one. Runs on the msgwindow thread
-    /// via [`request_reposition`] (or once during setup, before the dock is shown). The state
-    /// lock is never held across a Win32 call.
+    /// `ABM_SETPOS` is skipped when the granted band equals the current one, but the dock is
+    /// always re-placed (one async `SetWindowPos`): tao rescales the dock's rect on
+    /// `WM_DPICHANGED` even when the band already matches the new scale. Runs on the msgwindow
+    /// thread via [`request_reposition`] (or once during setup, before the dock is shown). The
+    /// state lock is never held across a Win32 call.
     pub fn reposition(&self) {
         let (hwnd, edge, current) = {
             let s = self.state();
             if !s.registered {
                 return;
             }
-            (s.hwnd, s.edge, s.band)
+            (s.hwnd, s.edge, s.granted)
         };
         let Some((monitor, scale)) = primary_monitor() else {
             tracing::warn!("appbar: no primary monitor info, reposition skipped");
@@ -134,19 +136,24 @@ impl AppBar {
         unsafe { SHAppBarMessage(ABM_QUERYPOS, &mut data) };
         let queried = Rect::from(data.rc);
         let band = granted_band(queried, edge, proposed.height());
-        if current == Some(band) {
-            tracing::debug!("appbar: band unchanged {band:?}");
-            return;
-        }
-        data.rc = band.into();
-        unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
-        let reserved = Rect::from(data.rc);
-        tracing::info!("appbar: scale {scale}, queried {queried:?}, band {band:?}, reserved {reserved:?}");
+        let reserved = match current {
+            Some((current_band, reserved)) if current_band == band => {
+                tracing::debug!("appbar: band unchanged {band:?}");
+                reserved
+            }
+            _ => {
+                data.rc = band.into();
+                unsafe { SHAppBarMessage(ABM_SETPOS, &mut data) };
+                let reserved = Rect::from(data.rc);
+                tracing::info!("appbar: scale {scale}, queried {queried:?}, band {band:?}, reserved {reserved:?}");
+                reserved
+            }
+        };
 
         let area = dock_area(monitor, reserved, edge);
         let width = {
             let mut s = self.state();
-            s.band = Some(band);
+            s.granted = Some((band, reserved));
             s.area = Some((area, scale));
             s.content_width_dip
         };
@@ -176,7 +183,7 @@ impl AppBar {
                 return;
             }
             s.registered = false;
-            s.band = None;
+            s.granted = None;
             s.area = None;
             s.hwnd
         };
@@ -193,7 +200,7 @@ pub fn request_reposition() {
     if REPOSITION_PENDING.swap(true, Ordering::AcqRel) {
         return;
     }
-    if !msgwindow::post(msgwindow::WM_REPOSITION, 0) {
+    if !msgwindow::post(msgwindow::WM_REPOSITION) {
         REPOSITION_PENDING.store(false, Ordering::Release);
     }
 }

@@ -37,8 +37,8 @@ pub fn setup(app: &App) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Re-reserves and re-places the dock after taskbar or display changes. Tauri's
-/// `ScaleFactorChanged` (WM_DPICHANGED) is wired in `lib.rs`.
+/// Re-reserves and re-places the dock after taskbar or display changes. DPI changes request
+/// repositions from Tauri's `ScaleFactorChanged` (`lib.rs`) and the dock subclass.
 fn spawn_reposition_listener() -> std::io::Result<()> {
     let rx = msgwindow::subscribe();
     std::thread::Builder::new().name("shell-reposition".into()).spawn(move || {
