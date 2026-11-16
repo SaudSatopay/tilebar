@@ -1,6 +1,6 @@
 //! Fullscreen detection: while an app covers the dock's monitor the dock hides and services
-//! pause (spec §5.2, §14). Driven by the foreground / location-change WinEvents that
-//! `msgwindow` already forwards; no hooks of its own.
+//! pause (spec §5.2, §14). Driven by the foreground / location-change WinEvents and the
+//! window-destroyed shell hook that `msgwindow` already forwards; no hooks of its own.
 
 use std::sync::atomic::Ordering;
 
@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible,
+    GetClassNameW, GetForegroundWindow, GetWindowRect, IsIconic, IsWindow, IsWindowVisible, HSHELL_WINDOWDESTROYED,
 };
 
 use super::geometry::Rect;
@@ -75,6 +75,14 @@ fn next_fs_window(current: Option<isize>, current_still_fullscreen: bool, fg: Op
         Some(f) if f.fullscreen => Some(f.hwnd),
         Some(_) => None,
     }
+}
+
+/// Whether the remembered fullscreen window `current` still keeps the dock hidden, given
+/// `still_fullscreen` (see [`still_fullscreen`]). `destroyed` is a window the shell just reported
+/// destroyed: if it is `current` it no longer counts, even while `IsWindow` can still see it
+/// (the shell hook may arrive first).
+fn holds_dock_hidden(current: Option<isize>, destroyed: Option<isize>, still_fullscreen: impl Fn(isize) -> bool) -> bool {
+    current.is_some_and(|w| destroyed != Some(w) && still_fullscreen(w))
 }
 
 /// Whether `hwnd` is a live, visible, non-minimized fullscreen cover of the primary monitor.
@@ -139,8 +147,12 @@ pub fn start(app: AppHandle, snapshots: SnapshotStore, paused: Paused) -> std::i
         // The window that hid the dock; `Some` while hidden.
         let mut fs_window: Option<isize> = None;
         emitter.emit(DockState { hidden_for_fullscreen: false });
-        let mut evaluate = || {
-            let still = fs_window.is_some_and(still_fullscreen);
+        // `destroyed`: a window the shell reported destroyed; only the remembered one matters.
+        let mut evaluate = |destroyed: Option<isize>| {
+            if destroyed.is_some() && destroyed != fs_window {
+                return;
+            }
+            let still = holds_dock_hidden(fs_window, destroyed, still_fullscreen);
             let next = next_fs_window(fs_window, still, foreground());
             let (was, now) = (fs_window.is_some(), next.is_some());
             fs_window = next;
@@ -157,10 +169,14 @@ pub fn start(app: AppHandle, snapshots: SnapshotStore, paused: Paused) -> std::i
             paused.0.store(now, Ordering::Release);
             emitter.emit(DockState { hidden_for_fullscreen: now });
         };
-        evaluate();
+        evaluate(None);
         for msg in rx {
-            if matches!(msg, ShellMsg::Foreground(_) | ShellMsg::LocationChange(_) | ShellMsg::DisplayChanged) {
-                evaluate();
+            match msg {
+                ShellMsg::Foreground(_) | ShellMsg::LocationChange(_) | ShellMsg::DisplayChanged => evaluate(None),
+                // Closing the fullscreen window while a window on another monitor has focus
+                // changes no foreground, so this is the only event that brings the dock back.
+                ShellMsg::ShellHook(HSHELL_WINDOWDESTROYED, hwnd) => evaluate(Some(hwnd)),
+                _ => {}
             }
         }
     })?;
@@ -195,6 +211,20 @@ mod tests {
     #[test]
     fn another_fullscreen_window_takes_over_when_the_first_is_gone() {
         assert_eq!(next_fs_window(Some(FS), false, fg(OTHER, true)), Some(OTHER));
+    }
+    #[test]
+    fn destroyed_fullscreen_window_releases_the_dock_while_another_monitor_has_focus() {
+        // The shell reports FS destroyed; IsWindow may still see it (probe says "still fullscreen").
+        let still = holds_dock_hidden(Some(FS), Some(FS), |_| true);
+        assert!(!still);
+        assert_eq!(next_fs_window(Some(FS), still, fg(OTHER, false)), None);
+    }
+    #[test]
+    fn other_destroyed_windows_do_not_release_it() {
+        assert!(holds_dock_hidden(Some(FS), Some(OTHER), |_| true));
+        assert!(holds_dock_hidden(Some(FS), None, |w| w == FS));
+        assert!(!holds_dock_hidden(Some(FS), None, |_| false));
+        assert!(!holds_dock_hidden(None, None, |_| true));
     }
     #[test]
     fn null_or_dock_foreground_keeps_state() {

@@ -1,3 +1,4 @@
+mod apps;
 mod config;
 mod emit;
 mod services;
@@ -38,7 +39,7 @@ fn init_tracing(prefix: &str) -> Option<WorkerGuard> {
     Some(guard)
 }
 
-/// Any panic restores the taskbar first (spec §5.3), then reports as usual.
+/// Any panic restores the taskbar first (spec Â§5.3), then reports as usual.
 fn install_panic_hook() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -91,12 +92,14 @@ pub fn run() {
 
     let claude = Arc::new(services::claude::ClaudeService::default());
     let weather = Arc::new(services::weather::WeatherService::default());
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
-        .on_menu_event(|app, event| settings::on_menu_event(app, event.id().as_ref()))
+        .on_menu_event(|app, event| settings::on_menu_event(app, event.id().as_ref()));
+    // `http://dockimg.localhost/{icon,art}/<hash>.png`.
+    apps::icons::register_protocol(builder)
         .manage(snapshots.clone())
         .manage(services::Paused(paused.clone()))
         .manage(claude.clone())
@@ -123,8 +126,10 @@ pub fn run() {
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),
                 paused: paused.clone(),
             };
-            // Widget services are registered by later tasks.
-            let all: Vec<Arc<dyn services::Service>> = vec![claude.clone(), weather.clone()];
+            let apps = Arc::new(apps::AppsService::new());
+            // Managed so the apps commands can reach its windows and last foreground window.
+            app.manage(apps.clone());
+            let all: Vec<Arc<dyn services::Service>> = vec![apps, claude.clone(), weather.clone()];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })

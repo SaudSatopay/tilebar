@@ -1,0 +1,494 @@
+//! The apps section (spec §5.4): pinned apps, open taskbar-eligible windows grouped per app,
+//! and their icons.
+//!
+//! [`AppsService`] keeps the tracked windows and the last foreground window that isn't ours,
+//! and emits `widget:apps` on change. Shell-hook messages drive it (registered on the shell
+//! message window by `shell::msgwindow`); there is no polling.
+
+pub mod eligibility;
+pub mod enumerate;
+pub mod grouping;
+pub mod icons;
+pub mod pinned;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use tauri::{AppHandle, Manager};
+use ts_rs::TS;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
+use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, HSHELL_HIGHBIT, HSHELL_MONITORCHANGED, HSHELL_REDRAW, HSHELL_WINDOWACTIVATED,
+    HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, HSHELL_WINDOWREPLACED,
+};
+
+use crate::config::{self, Config, LaunchTarget, PinnedApp};
+use crate::emit::ChangeEmitter;
+use crate::services::{Service, ServiceCtx};
+use crate::shell::msgwindow::{self, ShellMsg};
+
+pub use grouping::{build_items, group_windows};
+pub use icons::icon_png;
+pub use pinned::seed_pinned;
+
+pub const EVENT: &str = "widget:apps";
+
+/// Payload of `widget:apps`.
+#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct AppsState {
+    pub items: Vec<AppItem>,
+}
+
+/// One dock button: a pinned app and/or a running app's windows.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq, TS)]
+#[ts(export)]
+pub struct AppItem {
+    /// Stable id: the pin's `id` for pinned apps, else the windows' `app_key`. Commands take it.
+    pub key: String,
+    pub name: String,
+    /// `http://dockimg.localhost/icon/<hash>.png`, or empty if no icon could be extracted.
+    pub icon: String,
+    pub pinned: bool,
+    pub running: bool,
+    /// Holds the last foreground window that isn't ours.
+    pub active: bool,
+    pub window_count: u32,
+}
+
+/// A taskbar-eligible top-level window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrackedWindow {
+    pub hwnd: isize,
+    /// AUMID if present, else the lowercase exe path.
+    pub app_key: String,
+    pub title: String,
+    pub exe_path: Option<String>,
+    /// As of the last enumeration; [`AppsService::windows_for`] reads it live.
+    pub minimized: bool,
+}
+
+/// Icons are drawn at 32 CSS px (`src/widgets/apps/Tile.module.css`, `.icon`).
+const ICON_DIP: f64 = 32.0;
+/// Not in the `windows` crate: activation of a fullscreen app, and a window flashing.
+const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
+const HSHELL_FLASH: u32 = HSHELL_REDRAW | HSHELL_HIGHBIT;
+/// How long the worker waits for a burst of shell messages to end before acting on it.
+const SETTLE: Duration = Duration::from_millis(40);
+
+/// Window tracking, pins, grouping and icons behind the apps tile.
+#[derive(Default)]
+pub struct AppsService {
+    /// Taskbar-eligible windows in first-seen order.
+    windows: Arc<Mutex<Vec<TrackedWindow>>>,
+    /// The last foreground window that isn't ours or shell UI (the Start menu); 0 = none.
+    foreground: Arc<AtomicIsize>,
+    worker: Mutex<Option<Sender<Event>>>,
+    app: Mutex<Option<AppHandle>>,
+}
+
+impl AppsService {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The last foreground window that isn't ours or the Start menu.
+    pub fn last_foreground(&self) -> Option<isize> {
+        Some(self.foreground.load(Ordering::Acquire)).filter(|&h| h != 0)
+    }
+
+    /// A copy of the tracked windows, in first-seen order.
+    pub fn tracked(&self) -> Vec<TrackedWindow> {
+        self.windows.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The windows of the item with this key, in first-seen order, each with whether it is
+    /// minimized right now.
+    pub fn windows_for(&self, key: &str) -> Vec<(isize, bool)> {
+        let pins = self.app.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(current_pins).unwrap_or_default();
+        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        group_windows(&pins, &windows, key).iter().map(|w| (w.hwnd, enumerate::is_minimized(w.hwnd))).collect()
+    }
+
+    /// Rebuilds and emits the items, e.g. after `config.pinned` changed. Returns at once.
+    pub fn refresh(&self) {
+        if let Some(tx) = self.worker.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+            let _ = tx.send(Event::Refresh);
+        }
+    }
+}
+
+impl Service for AppsService {
+    fn widget_id(&self) -> &'static str {
+        "apps"
+    }
+
+    fn start(&self, ctx: ServiceCtx) -> anyhow::Result<()> {
+        let mut worker = self.worker.lock().unwrap_or_else(PoisonError::into_inner);
+        if worker.is_some() {
+            return Ok(());
+        }
+        let (tx, rx) = mpsc::channel();
+        // Shell messages reach the worker through its own channel, which also carries Refresh
+        // and Stop. The forwarder ends at the first message after the worker is gone.
+        let shell = msgwindow::subscribe();
+        let forward = tx.clone();
+        std::thread::Builder::new().name("apps-shell".into()).spawn(move || {
+            for msg in shell {
+                if forward.send(Event::Shell(msg)).is_err() {
+                    break;
+                }
+            }
+        })?;
+        let w = Worker {
+            emitter: ChangeEmitter::new(ctx.app.clone(), EVENT, ctx.snapshots.clone()),
+            app: ctx.app.clone(),
+            windows: self.windows.clone(),
+            foreground: self.foreground.clone(),
+            icons: HashMap::new(),
+            names: HashMap::new(),
+            px: 0,
+            last_logged: None,
+        };
+        std::thread::Builder::new().name("apps".into()).spawn(move || w.run(rx))?;
+        *worker = Some(tx);
+        *self.app.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx.app);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        if let Some(tx) = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = tx.send(Event::Stop);
+        }
+    }
+}
+
+enum Event {
+    Shell(ShellMsg),
+    Refresh,
+    Stop,
+}
+
+/// What one burst of events asks for.
+#[derive(Default)]
+struct Batch {
+    /// Re-enumerate every window (created, destroyed, activated, replaced, display changes).
+    enumerate: bool,
+    /// Windows whose title changed or that flashed: refresh just those.
+    redraw: Vec<isize>,
+    /// Foreground changes, in order.
+    foreground: Vec<isize>,
+    /// Icon size may have changed.
+    display: bool,
+    /// Rebuild and emit (pins changed).
+    publish: bool,
+}
+
+impl Batch {
+    /// Nothing to do: only messages the apps don't use (location changes while a window is
+    /// dragged, power, session).
+    fn is_empty(&self) -> bool {
+        !self.enumerate && self.redraw.is_empty() && self.foreground.is_empty() && !self.display && !self.publish
+    }
+
+    /// Adds `e`; false for Stop.
+    fn add(&mut self, e: Event) -> bool {
+        match e {
+            Event::Stop => return false,
+            Event::Refresh => self.publish = true,
+            Event::Shell(ShellMsg::ShellHook(code, hwnd)) => match code {
+                HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED
+                | HSHELL_WINDOWREPLACED | HSHELL_MONITORCHANGED => self.enumerate = true,
+                HSHELL_REDRAW | HSHELL_FLASH => self.redraw.push(hwnd),
+                _ => {}
+            },
+            Event::Shell(ShellMsg::Foreground(hwnd)) => self.foreground.push(hwnd),
+            Event::Shell(ShellMsg::DisplayChanged) => {
+                self.display = true;
+                self.enumerate = true;
+            }
+            // A new Explorer means new shell windows.
+            Event::Shell(ShellMsg::TaskbarCreated) => self.enumerate = true,
+            Event::Shell(_) => {}
+        }
+        true
+    }
+}
+
+struct Worker {
+    app: AppHandle,
+    emitter: ChangeEmitter<AppsState>,
+    windows: Arc<Mutex<Vec<TrackedWindow>>>,
+    foreground: Arc<AtomicIsize>,
+    /// Icon URL (empty: extraction failed) per source and size.
+    icons: HashMap<String, String>,
+    /// Display name per unpinned app key.
+    names: HashMap<String, String>,
+    px: u32,
+    /// The items last written to the debug log.
+    last_logged: Option<Vec<AppItem>>,
+}
+
+impl Worker {
+    fn run(mut self, rx: Receiver<Event>) {
+        let _com = ComGuard::new();
+        seed_pins_on_first_run(&self.app);
+        self.px = icon_px();
+        let fg = unsafe { GetForegroundWindow() }.0 as isize;
+        self.note_foreground(&[fg]);
+        self.enumerate();
+        self.publish();
+        while let Ok(first) = rx.recv() {
+            let mut batch = Batch::default();
+            if !batch.add(first) {
+                return;
+            }
+            let until = Instant::now() + SETTLE;
+            loop {
+                match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                    Ok(e) => {
+                        if !batch.add(e) {
+                            return;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if !batch.is_empty() {
+                self.apply(batch);
+            }
+        }
+    }
+
+    fn apply(&mut self, b: Batch) {
+        if b.display {
+            let px = icon_px();
+            if px != self.px {
+                self.px = px;
+                self.icons.clear();
+            }
+        }
+        self.note_foreground(&b.foreground);
+        if b.enumerate {
+            self.enumerate();
+        } else {
+            self.update_some(b.redraw.iter().chain(&b.foreground).copied());
+        }
+        self.publish();
+    }
+
+    /// Remembers the latest of `hwnds` that isn't ours or shell UI.
+    fn note_foreground(&self, hwnds: &[isize]) {
+        if let Some(&h) = hwnds
+            .iter()
+            .rev()
+            .find(|&&h| h != 0 && !enumerate::is_ours(h) && !enumerate::is_shell_ui_window(h))
+        {
+            self.foreground.store(h, Ordering::Release);
+        }
+    }
+
+    fn enumerate(&self) {
+        let fresh = enumerate::enumerate();
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        *windows = enumerate::merge_windows(&windows, fresh);
+    }
+
+    /// Refreshes the title of tracked windows among `hwnds`, and adds untracked ones that are
+    /// eligible, without a full enumeration.
+    fn update_some(&self, hwnds: impl Iterator<Item = isize>) {
+        let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        for h in hwnds {
+            match windows.iter_mut().find(|w| w.hwnd == h) {
+                Some(w) => w.title = enumerate::window_title(h),
+                None => windows.extend(enumerate::probe(h)),
+            }
+        }
+    }
+
+    fn publish(&mut self) {
+        let pins = current_pins(&self.app);
+        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let fg = Some(self.foreground.load(Ordering::Acquire)).filter(|&h| h != 0);
+        let mut items = build_items(&pins, &windows, fg);
+        for item in &mut items {
+            if item.pinned {
+                if let Some(pin) = pins.iter().find(|p| p.id == item.key) {
+                    item.icon = self.icon(&[pin.target.clone()]);
+                }
+                continue;
+            }
+            let exe = windows.iter().find(|w| w.app_key.eq_ignore_ascii_case(&item.key)).and_then(|w| w.exe_path.clone());
+            let mut sources = Vec::new();
+            if !item.key.contains('\\') && !item.key.starts_with("hwnd:") {
+                sources.push(LaunchTarget::Aumid(item.key.clone()));
+            }
+            sources.extend(exe.map(LaunchTarget::Path));
+            item.icon = self.icon(&sources);
+            if let Some(name) = self.name(&item.key, &sources) {
+                item.name = name;
+            }
+        }
+        if tracing::enabled!(tracing::Level::DEBUG) && self.last_logged.as_ref() != Some(&items) {
+            // Names and flags only; never window titles.
+            let summary: Vec<String> = items
+                .iter()
+                .map(|i| {
+                    let flags = [(i.pinned, "pinned"), (i.running, "running"), (i.active, "active"), (i.icon.is_empty(), "no-icon")];
+                    let on: Vec<&str> = flags.iter().filter(|f| f.0).map(|f| f.1).collect();
+                    format!("{} [{} x{}]", i.name, on.join(","), i.window_count)
+                })
+                .collect();
+            tracing::debug!("widget:apps {} items: {}", items.len(), summary.join("; "));
+            self.last_logged = Some(items.clone());
+        }
+        self.emitter.emit(AppsState { items });
+    }
+
+    /// The first icon that extracts among `sources`, or empty.
+    fn icon(&mut self, sources: &[LaunchTarget]) -> String {
+        for s in sources {
+            let key = format!("{s:?}|{}", self.px);
+            let px = self.px;
+            let url = self.icons.entry(key).or_insert_with(|| match icon_png(s, px) {
+                Ok(file) => icons::icon_url(&file),
+                Err(e) => {
+                    tracing::warn!("{e:#}");
+                    String::new()
+                }
+            });
+            if !url.is_empty() {
+                return url.clone();
+            }
+        }
+        String::new()
+    }
+
+    fn name(&mut self, key: &str, sources: &[LaunchTarget]) -> Option<String> {
+        if !self.names.contains_key(key) {
+            let name = sources.iter().find_map(icons::display_name).unwrap_or_default();
+            self.names.insert(key.to_owned(), name);
+        }
+        self.names.get(key).filter(|n| !n.is_empty()).cloned()
+    }
+}
+
+fn current_pins(app: &AppHandle) -> Vec<PinnedApp> {
+    app.state::<Mutex<Config>>().lock().unwrap_or_else(PoisonError::into_inner).pinned.clone()
+}
+
+/// First run only: copy Windows' taskbar pins into our config.
+fn seed_pins_on_first_run(app: &AppHandle) {
+    let state = app.state::<Mutex<Config>>();
+    let mut cfg = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if cfg.pins_seeded {
+        return;
+    }
+    if cfg.pinned.is_empty() {
+        cfg.pinned = seed_pinned();
+    }
+    cfg.pins_seeded = true;
+    if let Err(e) = cfg.save(&config::data_dir()) {
+        tracing::error!("saving seeded pins failed: {e:#}");
+    }
+}
+
+/// The icon size in physical pixels for the dock's current DPI.
+fn icon_px() -> u32 {
+    let dock = crate::shell::dock_window::hwnd();
+    let dpi = if dock.is_invalid() { 0 } else { unsafe { GetDpiForWindow(dock) } };
+    let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
+    (ICON_DIP * scale).ceil() as u32
+}
+
+/// Initializes COM (STA) for its lifetime if this thread hasn't already; harmless if it has.
+pub(crate) struct ComGuard(bool);
+
+impl ComGuard {
+    pub(crate) fn new() -> Self {
+        // S_OK and S_FALSE both need a matching CoUninitialize; RPC_E_CHANGED_MODE (already
+        // MTA) does not.
+        ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// A string property from a property store; `None` if missing or empty.
+pub(crate) fn prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<String> {
+    unsafe {
+        let mut pv = store.GetValue(key).ok()?;
+        let s = PropVariantToStringAlloc(&pv).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        });
+        let _ = PropVariantClear(&mut pv);
+        s.filter(|s| !s.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch(events: Vec<Event>) -> (Batch, bool) {
+        let mut b = Batch::default();
+        let alive = events.into_iter().all(|e| b.add(e));
+        (b, alive)
+    }
+
+    #[test]
+    fn window_lifecycle_hooks_re_enumerate_and_redraws_stay_targeted() {
+        for code in [HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, HSHELL_WINDOWACTIVATED, HSHELL_RUDEAPPACTIVATED, HSHELL_WINDOWREPLACED] {
+            let (b, _) = batch(vec![Event::Shell(ShellMsg::ShellHook(code, 7))]);
+            assert!(b.enumerate, "code {code:#x}");
+        }
+        let (b, _) = batch(vec![
+            Event::Shell(ShellMsg::ShellHook(HSHELL_REDRAW, 7)),
+            Event::Shell(ShellMsg::ShellHook(HSHELL_FLASH, 8)),
+        ]);
+        assert!(!b.enumerate);
+        assert_eq!(b.redraw, vec![7, 8]);
+    }
+
+    #[test]
+    fn foreground_display_refresh_and_stop() {
+        let (b, alive) = batch(vec![
+            Event::Shell(ShellMsg::Foreground(1)),
+            Event::Shell(ShellMsg::Foreground(2)),
+            Event::Shell(ShellMsg::DisplayChanged),
+            Event::Refresh,
+        ]);
+        assert!(alive);
+        assert_eq!(b.foreground, vec![1, 2]);
+        assert!(b.display && b.enumerate && b.publish);
+        assert!(!batch(vec![Event::Refresh, Event::Stop]).1);
+    }
+
+    #[test]
+    fn unused_messages_make_an_empty_batch() {
+        let (b, _) = batch(vec![
+            Event::Shell(ShellMsg::LocationChange(1)),
+            Event::Shell(ShellMsg::Power(4)),
+            Event::Shell(ShellMsg::ShellHook(8, 0)), // HSHELL_LANGUAGE
+        ]);
+        assert!(b.is_empty());
+        assert!(!batch(vec![Event::Refresh]).0.is_empty());
+    }
+}
