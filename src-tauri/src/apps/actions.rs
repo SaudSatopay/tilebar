@@ -2,10 +2,11 @@
 //! and close. The decisions are pure functions; the effects are Win32 calls.
 //!
 //! Window effects never block on the target app: minimize and restore go through
-//! `ShowWindowAsync`, close is a posted `WM_CLOSE` (never `TerminateProcess`), and the
-//! foreground switch runs on the shell message thread. `ShellExecuteW` may take a while (or show
-//! an error box), so launches get a thread of their own.
+//! `ShowWindowAsync`, close is a posted `WM_CLOSE` (never `TerminateProcess`), and each
+//! foreground switch runs on a short-lived thread of its own, never on the shell message thread.
+//! `ShellExecuteW` may take a while (or show an error box), so launches get a thread too.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,15 +19,15 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindowAsync, GW_OWNER, SW_MINIMIZE, SW_RESTORE,
-    SW_SHOWNORMAL, WM_CLOSE,
+    EnumWindows, GetForegroundWindow, GetLastActivePopup, GetWindow, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindow, IsWindowVisible, PeekMessageW, PostMessageW, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindowAsync, GW_OWNER, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, WM_CLOSE,
+    WM_NULL,
 };
 
 use super::grouping::same;
 use super::{enumerate, icons, AppsService, ComGuard};
 use crate::config::{self, Config, LaunchTarget, PinnedApp};
-use crate::shell::msgwindow;
 
 /// What a left click on an app item does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,23 +80,49 @@ pub fn effective_foreground(
     Some(Some(root_owner(f)).filter(|&r| r != 0).unwrap_or(f))
 }
 
-/// What a new pin for a running app launches, from its item key (the windows' `app_key`) and
-/// exe. Packaged apps (`<family>!<app>`) and File Explorer go through `shell:AppsFolder`; a
-/// desktop app's own AUMID may have no Start-menu entry to launch, so it runs its exe.
-pub fn pin_target(key: &str, exe: Option<&str>) -> Option<LaunchTarget> {
-    if key.contains('!') || key == enumerate::EXPLORER_AUMID {
-        return Some(LaunchTarget::Aumid(key.to_owned()));
+/// The pin for a running app, from its item key (the windows' `app_key`), its exe and its name.
+/// - An AUMID key that `shell:AppsFolder` resolves (`aumid_resolves`) launches through it: Store
+///   and packaged apps, File Explorer, Chrome PWAs and profiles, Squirrel apps' Start-menu
+///   entries. Packaged apps and File Explorer pin by AUMID even if the check fails, since their
+///   exe can't be started directly.
+/// - Otherwise the exe; a Squirrel `<root>\app-<version>\X.exe`, which an update deletes, pins
+///   the `<root>\X.exe` stub instead when it exists (`file_exists`).
+/// - Ids follow seeding ([`super::pinned::pin_id`]): the AUMID for an AUMID target, the target
+///   file in lowercase for a path, so the app's windows group under the pin.
+///
+/// `None`: nothing to launch (a window known only by its HWND, an AUMID with no exe).
+pub fn pin_for(
+    key: &str,
+    exe: Option<&str>,
+    name: String,
+    aumid_resolves: impl Fn(&str) -> bool,
+    file_exists: impl Fn(&str) -> bool,
+) -> Option<PinnedApp> {
+    let is_aumid = !key.is_empty() && !key.contains('\\') && !key.starts_with("hwnd:");
+    if is_aumid && (key.contains('!') || key == enumerate::EXPLORER_AUMID || aumid_resolves(key)) {
+        return Some(PinnedApp { id: key.to_owned(), name, target: LaunchTarget::Aumid(key.to_owned()) });
     }
-    if let Some(exe) = exe.filter(|e| !e.is_empty()) {
-        return Some(LaunchTarget::Path(exe.to_owned()));
+    let exe = exe.filter(|e| !e.is_empty()).or_else(|| key.contains('\\').then_some(key))?;
+    let path = squirrel_stub(exe).filter(|s| file_exists(s)).unwrap_or_else(|| exe.to_owned());
+    Some(PinnedApp { id: path.to_lowercase(), name, target: LaunchTarget::Path(path) })
+}
+
+/// `<root>\X.exe` for a Squirrel install's `<root>\app-<version>\X.exe`.
+fn squirrel_stub(exe: &str) -> Option<String> {
+    let exe = Path::new(exe);
+    let version_dir = exe.parent()?;
+    if !version_dir.file_name()?.to_string_lossy().to_ascii_lowercase().starts_with("app-") {
+        return None;
     }
-    if key.starts_with("hwnd:") {
-        None
-    } else if key.contains('\\') {
-        Some(LaunchTarget::Path(key.to_owned()))
-    } else {
-        Some(LaunchTarget::Aumid(key.to_owned()))
-    }
+    let root = version_dir.parent().filter(|r| !r.as_os_str().is_empty())?;
+    Some(root.join(exe.file_name()?).to_string_lossy().into_owned())
+}
+
+/// Whether to share the foreground thread's input state for a switch: never with no foreground
+/// window or with our own thread, and never with a thread that is hung (`hung`) or doesn't
+/// answer at once (`responds`). While attached, our focus changes wait on that thread.
+pub fn should_attach(fg_thread: u32, me: u32, hung: impl FnOnce() -> bool, responds: impl FnOnce() -> bool) -> bool {
+    fg_thread != 0 && fg_thread != me && !hung() && responds()
 }
 
 /// `pins` with `pin` appended; `None` if a pin with its id is already there.
@@ -127,7 +154,7 @@ pub fn app_click(app: AppHandle, key: String) {
             Some(target) => launch(target),
             None => tracing::warn!("app_click: no windows and no pin to launch"),
         },
-        ClickAction::Activate(hwnd) => msgwindow::run_on_msg_thread(Box::new(move || activate(hwnd))),
+        ClickAction::Activate(hwnd) => on_activation_thread(move || activate(hwnd)),
         ClickAction::Minimize(hwnd) => minimize(hwnd),
     }
 }
@@ -165,20 +192,36 @@ pub fn app_action(app: AppHandle, key: String, action: AppAction) {
 pub fn app_menu_closed(app: AppHandle) {
     let Some(apps) = app.try_state::<Arc<AppsService>>() else { return };
     let Some(previous) = apps.last_foreground() else { return };
-    msgwindow::run_on_msg_thread(Box::new(move || {
+    on_activation_thread(move || {
         let fg = unsafe { GetForegroundWindow() };
         if enumerate::is_ours(fg.0 as isize) {
             activate(previous);
         }
-    }));
+    });
 }
 
-/// The pin for the running item `key`: its windows' exe, the item's display name.
+/// Runs a foreground switch on a short-lived thread of its own, never on the shell message
+/// thread (it runs the taskbar guard, the WinEvent hooks and the end-session restore): a switch
+/// that waits on a hung app, or on a minimized window's restore, then stalls only this thread.
+fn on_activation_thread(f: impl FnOnce() + Send + 'static) {
+    let spawned = std::thread::Builder::new().name("apps-activate".into()).spawn(move || {
+        // Creates this thread's message queue, which AttachThreadInput needs.
+        let mut msg = MSG::default();
+        let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+        f();
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("app_click: could not start the activation thread: {e}");
+    }
+}
+
+/// The pin for the running item `key` ([`pin_for`]), from its windows' exe and the item's
+/// display name. Runs on the command thread, outside the Config lock: the AUMID check is a COM
+/// call (`icons::apps_folder_resolves` brings its own `ComGuard`).
 fn new_pin(apps: &AppsService, key: &str) -> Option<PinnedApp> {
     let exe = apps.tracked().into_iter().find(|w| same(&w.app_key, key)).and_then(|w| w.exe_path);
-    let target = pin_target(key, exe.as_deref())?;
     let name = apps.item(key).map(|i| i.name).filter(|n| !n.is_empty()).unwrap_or_else(|| key.to_owned());
-    Some(PinnedApp { id: key.to_owned(), name, target })
+    pin_for(key, exe.as_deref(), name, icons::apps_folder_resolves, |p| Path::new(p).is_file())
 }
 
 /// Applies `edit` to `config.pinned` and saves; false if it changed nothing.
@@ -258,8 +301,7 @@ pub fn activation_target(
 }
 
 /// Restores `hwnd` if minimized and brings it, or its dialog ([`activation_target`]), to the
-/// front. Run on the shell message thread: it has the message queue `AttachThreadInput` needs,
-/// and it is never the dock's UI thread.
+/// front. Runs on an activation thread ([`on_activation_thread`]).
 fn activate(hwnd: isize) {
     let h = HWND(hwnd as _);
     unsafe {
@@ -313,9 +355,13 @@ fn first_owned_visible(owner: isize) -> Option<isize> {
     Some(state.1).filter(|&h| h != 0)
 }
 
+/// How long the foreground thread gets to answer before we decline to attach to it.
+const RESPONSIVE_MS: u32 = 50;
+
 /// `SetForegroundWindow` from a process that isn't in front: the dock never takes activation,
 /// so Windows' foreground lock would refuse the call (and flash the window instead). Sharing
-/// the foreground thread's input state for the call lifts it.
+/// the foreground thread's input state for the call lifts it, unless that thread is hung or
+/// busy ([`should_attach`]); then the plain call is tried. Attach and detach always pair up.
 fn set_foreground(target: HWND) -> bool {
     unsafe {
         let fg = GetForegroundWindow();
@@ -324,13 +370,24 @@ fn set_foreground(target: HWND) -> bool {
         }
         let fg_thread = if fg.is_invalid() { 0 } else { GetWindowThreadProcessId(fg, None) };
         let me = GetCurrentThreadId();
-        let attached = fg_thread != 0 && fg_thread != me && AttachThreadInput(me, fg_thread, true).as_bool();
+        let attach = should_attach(fg_thread, me, || IsHungAppWindow(fg).as_bool(), || responds(fg));
+        let attached = attach && AttachThreadInput(me, fg_thread, true).as_bool();
         let ok = SetForegroundWindow(target).as_bool();
         if attached {
             let _ = AttachThreadInput(me, fg_thread, false);
         }
+        tracing::debug!("set_foreground: attached={attached} ok={ok}");
         ok
     }
+}
+
+/// Whether `hwnd`'s thread answers a `WM_NULL` within [`RESPONSIVE_MS`].
+fn responds(hwnd: HWND) -> bool {
+    let mut result = 0usize;
+    let r = unsafe {
+        SendMessageTimeoutW(hwnd, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, RESPONSIVE_MS, Some(&mut result))
+    };
+    r.0 != 0
 }
 
 /// Minimizes `hwnd`; Windows activates the next window.
@@ -430,22 +487,100 @@ mod tests {
     }
 
     #[test]
-    fn pin_targets_packaged_apps_by_aumid_and_desktop_apps_by_exe() {
-        let calc = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
-        let frame_host = Some(r"C:\Windows\System32\ApplicationFrameHost.exe");
-        assert_eq!(pin_target(calc, frame_host), Some(LaunchTarget::Aumid(calc.into())));
-        assert_eq!(
-            pin_target("Microsoft.Windows.Explorer", Some(r"C:\Windows\explorer.exe")),
-            Some(LaunchTarget::Aumid("Microsoft.Windows.Explorer".into()))
-        );
-        // A desktop app's own AUMID may not be launchable through shell:AppsFolder; its exe is.
+    fn attach_only_to_a_responsive_foreground_thread_of_another_app() {
+        let yes = || true;
+        let no = || false;
+        assert!(should_attach(7, 1, no, yes));
+        assert!(!should_attach(0, 1, no, yes), "no foreground window");
+        assert!(!should_attach(1, 1, no, yes), "our own thread");
+        assert!(!should_attach(7, 1, yes, yes), "hung (IsHungAppWindow)");
+        assert!(!should_attach(7, 1, no, no), "busy (WM_NULL timed out)");
+        // A window already known to be hung is not probed (the probe itself waits).
+        assert!(!should_attach(7, 1, yes, || panic!("probed a hung window")));
+    }
+
+    /// `aumid_resolves` for a fixed set of AUMIDs registered with the Start menu.
+    fn registered(aumids: &[&'static str]) -> impl Fn(&str) -> bool {
+        let aumids = aumids.to_vec();
+        move |a| aumids.iter().any(|k| k.eq_ignore_ascii_case(a))
+    }
+
+    fn running(hwnd: isize, app_key: &str, exe: &str) -> TrackedWindow {
+        TrackedWindow { hwnd, app_key: app_key.into(), title: "t".into(), exe_path: Some(exe.into()), minimized: false }
+    }
+
+    /// The new pin's item: pinned, and holding `windows`.
+    fn item_of(pin: &PinnedApp, windows: &[TrackedWindow]) -> crate::apps::AppItem {
+        let items = build_items(std::slice::from_ref(pin), windows, None);
+        assert_eq!(items.len(), 1, "every window groups under the new pin");
+        items[0].clone()
+    }
+
+    #[test]
+    fn a_registered_aumid_pins_through_the_apps_folder() {
+        // A Chrome PWA: its windows carry the app's AUMID but run plain chrome.exe.
+        let pwa = "Chrome._crx_abcdefghijklmnop";
         let chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe";
-        assert_eq!(pin_target("Chrome", Some(chrome)), Some(LaunchTarget::Path(chrome.into())));
-        assert_eq!(pin_target(r"c:\x\zed.exe", Some(r"C:\X\Zed.exe")), Some(LaunchTarget::Path(r"C:\X\Zed.exe".into())));
+        let pin = pin_for(pwa, Some(chrome), "Mail".into(), registered(&[pwa]), |_| false).unwrap();
+        assert_eq!((pin.id.as_str(), pin.name.as_str()), (pwa, "Mail"));
+        assert_eq!(pin.target, LaunchTarget::Aumid(pwa.into()));
+        let item = item_of(&pin, &[running(1, pwa, chrome)]);
+        assert!(item.pinned && item.running);
+        // A Squirrel app whose Start-menu shortcut carries its AUMID: launching through it
+        // survives auto-updates.
+        let discord = "com.squirrel.Discord.Discord";
+        let versioned = r"C:\u\AppData\Local\Discord\app-1.0.9\Discord.exe";
+        let pin = pin_for(discord, Some(versioned), "Discord".into(), registered(&[discord]), |_| true).unwrap();
+        assert_eq!(pin.target, LaunchTarget::Aumid(discord.into()));
+    }
+
+    #[test]
+    fn packaged_apps_and_file_explorer_pin_by_aumid_even_if_unregistered() {
+        // A packaged app's exe can't be started directly.
+        let calc = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        let frame_host = r"C:\Windows\System32\ApplicationFrameHost.exe";
+        let pin = pin_for(calc, Some(frame_host), "Calculator".into(), registered(&[]), |_| true).unwrap();
+        assert_eq!(pin.id, calc);
+        assert_eq!(pin.target, LaunchTarget::Aumid(calc.into()));
+        let pin = pin_for(enumerate::EXPLORER_AUMID, Some(r"C:\Windows\explorer.exe"), "File Explorer".into(), registered(&[]), |_| true)
+            .unwrap();
+        assert_eq!(pin.target, LaunchTarget::Aumid(enumerate::EXPLORER_AUMID.into()));
+    }
+
+    #[test]
+    fn a_squirrel_exe_pins_its_root_stub_not_the_versioned_exe() {
+        let versioned = r"C:\u\AppData\Local\Discord\app-1.0.9\Discord.exe";
+        let stub = r"C:\u\AppData\Local\Discord\Discord.exe";
+        let key = versioned.to_lowercase(); // windows without an AUMID key on the exe
+        let pin = pin_for(&key, Some(versioned), "Discord".into(), registered(&[]), |p| p.eq_ignore_ascii_case(stub)).unwrap();
+        assert_eq!(pin.target, LaunchTarget::Path(stub.into()));
+        // The id seeding gives a shortcut to that stub: its target file, lowercase.
+        assert_eq!(pin.id, stub.to_lowercase());
+        // This version's windows and the next one's group under it.
+        let next = r"C:\u\AppData\Local\Discord\app-1.0.10\Discord.exe";
+        let item = item_of(&pin, &[running(1, &key, versioned), running(2, &next.to_lowercase(), next)]);
+        assert!(item.pinned && item.running && item.window_count == 2);
+        // No stub on disk: the exe itself.
+        let pin = pin_for(&key, Some(versioned), "Discord".into(), registered(&[]), |_| false).unwrap();
+        assert_eq!(pin.id, key);
+        assert_eq!(pin.target, LaunchTarget::Path(versioned.into()));
+    }
+
+    #[test]
+    fn other_desktop_apps_pin_their_exe_and_unlaunchable_ones_are_not_pinned() {
+        let zed = r"C:\X\Zed.exe";
+        let pin = pin_for(r"c:\x\zed.exe", Some(zed), "Zed".into(), registered(&[]), |_| true).unwrap();
+        assert_eq!(pin.id, r"c:\x\zed.exe");
+        assert_eq!(pin.target, LaunchTarget::Path(zed.into()));
+        // A desktop app's own AUMID with no Start-menu entry: its exe, which its windows match.
+        let tool = r"C:\Apps\Tool.exe";
+        let pin = pin_for("Vendor.Tool", Some(tool), "Tool".into(), registered(&[]), |_| true).unwrap();
+        assert_eq!(pin.id, r"c:\apps\tool.exe");
+        assert_eq!(pin.target, LaunchTarget::Path(tool.into()));
+        assert!(item_of(&pin, &[running(1, "Vendor.Tool", tool)]).running);
         // Nothing to launch.
-        assert_eq!(pin_target("hwnd:1a2b", None), None);
-        assert_eq!(pin_target(r"c:\x\zed.exe", None), Some(LaunchTarget::Path(r"c:\x\zed.exe".into())));
-        assert_eq!(pin_target("Vendor.App", None), Some(LaunchTarget::Aumid("Vendor.App".into())));
+        assert_eq!(pin_for("hwnd:1a2b", None, "?".into(), registered(&[]), |_| true), None);
+        assert_eq!(pin_for("Vendor.Tool", None, "Tool".into(), registered(&[]), |_| true), None);
     }
 
     fn pin(id: &str) -> PinnedApp {
