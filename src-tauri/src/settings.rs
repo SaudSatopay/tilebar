@@ -12,7 +12,10 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use ts_rs::TS;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
 
+use crate::apps;
 use crate::config::{self, City, Config, SavedTaskbar, TaskbarMode, TempUnit};
 use crate::services::weather::{self, WeatherService};
 use crate::shell::taskbar;
@@ -252,7 +255,9 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
         .maximizable(false)
         .build();
     match built {
-        Ok(_) => Ok(()),
+        // Opened from the dock menu, the foreground may already be back with the previous app
+        // (the menu hands it back), and a plain show then opens the window behind it.
+        Ok(w) => focus_settings(&w),
         // A concurrent open created it between our check and build (duplicate label): focus theirs.
         Err(e) => match app.get_webview_window(SETTINGS_LABEL) {
             Some(w) => focus_settings(&w),
@@ -261,8 +266,17 @@ fn show_settings(app: &AppHandle) -> tauri::Result<()> {
     }
 }
 
-/// The dock's right-click menu (outside tiles that own a menu): a native popup.
-#[tauri::command]
+/// The dock's right-click menu (outside tiles that own a menu): a native popup. Returns once the
+/// menu has closed; the frontend shows one menu at a time (`withMenu`), app menus included.
+///
+/// - Async: the menu then runs from the event loop, as Tauri's JS `popup()` does, not nested in
+///   the webview's IPC handler on the main thread, and it takes no webview resource lock.
+/// - Outside-click dismissal from the non-activating dock: muda calls `SetForegroundWindow(dock)`
+///   before `TrackPopupMenu`; the `WM_NULL` posted afterwards is the other half of that rule.
+/// - The dock is then the foreground window, so the foreground goes back to the previous app as
+///   after an app menu, unless something else took it meanwhile (the Settings window the menu
+///   opened).
+#[tauri::command(async)]
 pub fn show_dock_menu(window: WebviewWindow) -> Result<(), String> {
     let app = window.app_handle();
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
@@ -272,7 +286,14 @@ pub fn show_dock_menu(window: WebviewWindow) -> Result<(), String> {
         Menu::with_items(app, &[&settings, &sep, &quit])
     };
     let menu = build().map_err(|e| e.to_string())?;
-    window.popup_menu(&menu).map_err(|e| e.to_string())
+    let dock = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    let shown = window.popup_menu(&menu);
+    // SAFETY: posting a no-op message; a stale HWND only makes the call fail.
+    if let Err(e) = unsafe { PostMessageW(Some(HWND(dock as _)), WM_NULL, WPARAM(0), LPARAM(0)) } {
+        tracing::debug!("dock menu: posting WM_NULL failed: {e}");
+    }
+    apps::actions::hand_back_foreground(app, move |fg| fg == dock);
+    shown.map_err(|e| e.to_string())
 }
 
 /// Menu clicks (app-wide: popup menus report here).
