@@ -211,6 +211,52 @@ test('right-clicking an app opens only its own menu, never the dock menu', async
   expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
 });
 
+test('the dock menu and an app menu are never open together, in either order', async () => {
+  // Tauri's JS popup holds the webview's resource lock until its menu closes, and the dock
+  // menu runs on the same main thread: one menu at a time, and no menu call while one is open.
+  let rid = 0;
+  let closeAppMenu: () => void = () => {};
+  let closeDockMenu: () => void = () => {};
+  mockIPC(
+    (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'plugin:menu|new') return [++rid, `menu-${rid}`];
+      if (cmd === 'plugin:menu|popup') return new Promise<null>((r) => (closeAppMenu = () => r(null)));
+      if (cmd === 'show_dock_menu') return new Promise<null>((r) => (closeDockMenu = () => r(null)));
+      return null;
+    },
+    { shouldMockEvents: true },
+  );
+  render(<Dock layout={['apps']} mockData={{ apps: { items: appItems(2) } }} />);
+  const names = () => calls.map(([c]) => c);
+  const count = (c: string) => names().filter((n) => n === c).length;
+
+  // An app menu is open: right-clicking Start (the dock menu's area) does nothing.
+  fireEvent.contextMenu(screen.getByRole('button', { name: 'App 0' }));
+  await waitFor(() => expect(names()).toContain('plugin:menu|popup'));
+  fireEvent.contextMenu(screen.getByRole('button', { name: 'Start' }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(names()).not.toContain('show_dock_menu');
+  closeAppMenu();
+  await waitFor(() => expect(names()).toContain('app_menu_closed'));
+
+  // The dock menu is open: right-clicking an app creates no menu and pops nothing.
+  fireEvent.contextMenu(screen.getByRole('button', { name: 'Start' }));
+  await waitFor(() => expect(count('show_dock_menu')).toBe(1));
+  const before = calls.length;
+  fireEvent.contextMenu(screen.getByRole('button', { name: 'App 1' }));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls.slice(before).map(([c]) => c)).toEqual([]);
+  closeDockMenu();
+
+  // Once it has closed, menus open again.
+  await waitFor(() => {
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'App 1' }));
+    expect(count('plugin:menu|popup')).toBe(2);
+  });
+  closeAppMenu();
+});
+
 test('right-clicking the Start button (no menu of its own) still pops the dock menu', async () => {
   render(<Dock layout={['apps']} mockData={{ apps: { items: appItems(2) } }} />);
   fireEvent.contextMenu(screen.getByRole('button', { name: 'Start' }));

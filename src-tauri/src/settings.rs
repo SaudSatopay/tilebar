@@ -12,7 +12,10 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_autostart::ManagerExt;
 use ts_rs::TS;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
 
+use crate::apps;
 use crate::config::{self, City, Config, SavedTaskbar, TaskbarMode, TempUnit};
 use crate::services::weather::{self, WeatherService};
 use crate::shell::taskbar;
@@ -60,6 +63,12 @@ pub trait Effects {
     /// Hides in `mode`; `was_autohide` is what this process's restores will put back.
     fn apply_hide(&self, mode: TaskbarMode, was_autohide: bool) -> anyhow::Result<()>;
     fn set_autostart(&self, enabled: bool) -> anyhow::Result<()>;
+}
+
+/// `label` as native menu text, shown as written: Win32 menus take a single `&` as the mnemonic
+/// marker, so a literal one is doubled.
+pub fn menu_text(label: &str) -> String {
+    label.replace('&', "&&")
 }
 
 /// Whether the first successful run should switch launch-at-login on: only until it has
@@ -259,38 +268,68 @@ fn focus_settings(w: &WebviewWindow) -> tauri::Result<()> {
     w.set_focus()
 }
 
-fn show_settings(app: &AppHandle) -> tauri::Result<()> {
-    if let Some(w) = app.get_webview_window(SETTINGS_LABEL) {
-        return focus_settings(&w);
-    }
-    let built = WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
-        .title(format!("{} Settings", config::APP_NAME))
-        .inner_size(420.0, 360.0)
-        .resizable(false)
-        .maximizable(false)
-        .build();
-    match built {
-        Ok(_) => Ok(()),
-        // A concurrent open created it between our check and build (duplicate label): focus theirs.
-        Err(e) => match app.get_webview_window(SETTINGS_LABEL) {
-            Some(w) => focus_settings(&w),
-            None => Err(e),
-        },
+/// Held while finding or building the Settings window ([`find_or_build`]).
+static OPENING: Mutex<()> = Mutex::new(());
+
+/// `find()`, else `build()`, one caller at a time, so concurrent callers share one result. Tauri
+/// checks a new window's label only against windows already registered, and registers one only
+/// once it is built: unserialized, concurrent opens each built a window of their own.
+fn find_or_build<W, E>(lock: &Mutex<()>, find: impl Fn() -> Option<W>, build: impl FnOnce() -> Result<W, E>) -> Result<W, E> {
+    let _one_at_a_time = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match find() {
+        Some(w) => Ok(w),
+        None => build(),
     }
 }
 
-/// The dock's right-click menu (outside tiles that own a menu): a native popup.
-#[tauri::command]
+/// Shows and focuses the Settings window, creating it on first use. Never call it from the main
+/// thread: building waits on the main thread while holding [`OPENING`].
+fn show_settings(app: &AppHandle) -> tauri::Result<()> {
+    let w = find_or_build(
+        &OPENING,
+        || app.get_webview_window(SETTINGS_LABEL),
+        || {
+            WebviewWindowBuilder::new(app, SETTINGS_LABEL, WebviewUrl::App("index.html".into()))
+                .title(format!("{} Settings", config::APP_NAME))
+                .inner_size(420.0, 360.0)
+                .resizable(false)
+                .maximizable(false)
+                .build()
+        },
+    )?;
+    // Focus also a window just built: opened from the dock menu, the foreground may already be
+    // back with the previous app (the menu hands it back), and a plain show opens it behind that.
+    focus_settings(&w)
+}
+
+/// The dock's right-click menu (outside tiles that own a menu): a native popup. Returns once the
+/// menu has closed; the frontend shows one menu at a time (`withMenu`), app menus included.
+///
+/// - Async: the menu then runs from the event loop, as Tauri's JS `popup()` does, not nested in
+///   the webview's IPC handler on the main thread, and it takes no webview resource lock.
+/// - Outside-click dismissal from the non-activating dock: muda calls `SetForegroundWindow(dock)`
+///   before `TrackPopupMenu`; the `WM_NULL` posted afterwards is the other half of that rule.
+/// - The dock is then the foreground window, so the foreground goes back to the previous app as
+///   after an app menu, unless something else took it meanwhile (the Settings window the menu
+///   opened).
+#[tauri::command(async)]
 pub fn show_dock_menu(window: WebviewWindow) -> Result<(), String> {
     let app = window.app_handle();
     let build = || -> tauri::Result<Menu<tauri::Wry>> {
-        let settings = MenuItem::with_id(app, MENU_SETTINGS, "Settings…", true, None::<&str>)?;
+        let settings = MenuItem::with_id(app, MENU_SETTINGS, menu_text("Settings…"), true, None::<&str>)?;
         let sep = PredefinedMenuItem::separator(app)?;
-        let quit = MenuItem::with_id(app, MENU_QUIT, "Restore taskbar & quit", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, MENU_QUIT, menu_text("Restore taskbar & quit"), true, None::<&str>)?;
         Menu::with_items(app, &[&settings, &sep, &quit])
     };
     let menu = build().map_err(|e| e.to_string())?;
-    window.popup_menu(&menu).map_err(|e| e.to_string())
+    let dock = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+    let shown = window.popup_menu(&menu);
+    // SAFETY: posting a no-op message; a stale HWND only makes the call fail.
+    if let Err(e) = unsafe { PostMessageW(Some(HWND(dock as _)), WM_NULL, WPARAM(0), LPARAM(0)) } {
+        tracing::debug!("dock menu: posting WM_NULL failed: {e}");
+    }
+    apps::actions::hand_back_foreground(app, move |fg| fg == dock);
+    shown.map_err(|e| e.to_string())
 }
 
 /// Menu clicks (app-wide: popup menus report here).
@@ -384,6 +423,42 @@ mod tests {
     }
     fn oslo() -> City {
         City { name: "Oslo".into(), lat: 59.9, lon: 10.7 }
+    }
+
+    #[test]
+    fn concurrent_opens_build_one_window() {
+        // Tauri registers a window's label only once it is built, so concurrent opens (a
+        // double-clicked "Set city") each built a Settings window: three of them, seen live.
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let lock = Mutex::new(());
+        let registry: Mutex<Option<u32>> = Mutex::new(None);
+        let builds = AtomicU32::new(0);
+        let results: Vec<Result<u32, ()>> = std::thread::scope(|s| {
+            let open = || {
+                find_or_build(
+                    &lock,
+                    || *registry.lock().unwrap(),
+                    || {
+                        let id = 100 + builds.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                        *registry.lock().unwrap() = Some(id);
+                        Ok(id)
+                    },
+                )
+            };
+            let handles: Vec<_> = (0..4).map(|_| s.spawn(open)).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "one build, the others find it");
+        assert_eq!(results, vec![Ok(100); 4]);
+    }
+
+    #[test]
+    fn menu_labels_show_a_literal_ampersand() {
+        // Win32 menus read a single `&` as the mnemonic marker: "taskbar & quit" showed as
+        // "taskbar  quit" with an underlined space.
+        assert_eq!(menu_text("Restore taskbar & quit"), "Restore taskbar && quit");
+        assert_eq!(menu_text("Settings…"), "Settings…");
     }
 
     #[test]

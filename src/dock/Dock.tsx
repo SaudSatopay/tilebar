@@ -8,6 +8,7 @@ import {
   useState,
 } from 'react';
 import { cmd } from '../lib/ipc';
+import { withMenu } from '../lib/menuLock';
 import { useWidgetState } from '../lib/useWidgetState';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import type { WidgetDef } from '../widgets/types';
@@ -148,11 +149,15 @@ function TileSlot({ def, mockData }: { def: WidgetDef; mockData?: Record<string,
   );
 }
 
-/** Right-click outside tiles that own a menu (they call preventDefault) pops the native dock menu. */
+/**
+ * Right-click outside tiles that own a menu (they call preventDefault) pops the native dock
+ * menu, unless another menu is open ([`withMenu`]). `show_dock_menu` resolves once the menu has
+ * closed; Rust hands the foreground back itself.
+ */
 function onContextMenu(e: MouseEvent) {
   if (e.defaultPrevented) return;
   e.preventDefault();
-  cmd.showDockMenu().catch((err) => console.warn('show_dock_menu failed', err));
+  withMenu(() => cmd.showDockMenu()).catch((err) => console.warn('show_dock_menu failed', err));
 }
 
 function LiveTile({ def }: { def: WidgetDef }) {

@@ -190,11 +190,18 @@ pub fn app_action(app: AppHandle, key: String, action: AppAction) {
 /// window, give the foreground back to the app that had it, so typing reaches it again.
 #[tauri::command(async)]
 pub fn app_menu_closed(app: AppHandle) {
+    hand_back_foreground(&app, enumerate::is_ours);
+}
+
+/// After a popup menu owned by the dock has closed (an app item's menu, the dock menu): if the
+/// foreground window still passes `still_ours` (the user has not clicked another window since),
+/// give the foreground back to the app that had it. Runs on an activation thread.
+pub fn hand_back_foreground(app: &AppHandle, still_ours: impl Fn(isize) -> bool + Send + 'static) {
     let Some(apps) = app.try_state::<Arc<AppsService>>() else { return };
     let Some(previous) = apps.last_foreground() else { return };
     on_activation_thread(move || {
         let fg = unsafe { GetForegroundWindow() };
-        if enumerate::is_ours(fg.0 as isize) {
+        if still_ours(fg.0 as isize) {
             activate(previous);
         }
     });

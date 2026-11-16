@@ -1,6 +1,7 @@
 import { Menu } from '@tauri-apps/api/menu';
 import type { AppAction } from '../../lib/bindings/AppAction';
 import { cmd } from '../../lib/ipc';
+import { withMenu } from '../../lib/menuLock';
 import type { AppItem } from './types';
 
 export interface MenuEntry {
@@ -31,13 +32,11 @@ export function menuEntries(item: AppItem): MenuEntry[] {
  * menu first would drop it.
  */
 let shown: Menu | undefined;
-/** A menu is being created or is open. */
-let busy = false;
 
 /**
- * Shows the item's menu at the cursor as a native popup menu; one at a time. `popup()`
- * resolves once the menu has closed; showing it made the dock the foreground window, so Rust
- * then hands the foreground back to the app that had it.
+ * Shows the item's menu at the cursor as a native popup menu; one menu at a time, the dock
+ * menu included ([`withMenu`]). `popup()` resolves once the menu has closed; showing it made
+ * the dock the foreground window, so Rust then hands the foreground back to the app that had it.
  *
  * Every menu resource call happens strictly before `popup()`: Tauri's popup command holds the
  * webview's resource-table lock until the menu closes, while the main thread runs the menu, so
@@ -45,9 +44,8 @@ let busy = false;
  */
 export async function showAppMenu(item: AppItem): Promise<void> {
   const items = menuEntries(item);
-  if (busy || items.length === 0) return;
-  busy = true;
-  try {
+  if (items.length === 0) return;
+  await withMenu(async () => {
     const previous = shown;
     shown = undefined;
     await previous?.close().catch(() => {});
@@ -58,7 +56,5 @@ export async function showAppMenu(item: AppItem): Promise<void> {
     } finally {
       await cmd.appMenuClosed();
     }
-  } finally {
-    busy = false;
-  }
+  });
 }

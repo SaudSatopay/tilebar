@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
-use super::eligibility::{is_desktop, is_shell_ui, is_taskbar_eligible, WindowInfo};
+use super::eligibility::{is_desktop, is_never_an_app, is_shell_ui, is_taskbar_eligible, WindowInfo};
 use super::{prop_string, TrackedWindow};
 
 /// File Explorer's AUMID. Its windows carry no AUMID of their own, but its pinned shortcut
@@ -157,7 +157,7 @@ fn track(h: HWND, ctx: &Ctx, procs: &mut ProcCache) -> Option<TrackedWindow> {
     let (exe_path, process_aumid) = procs.entry(pid).or_insert_with(|| process_info(pid)).clone();
     let class = class_name(h);
     let exe_file = exe_path.as_deref().map(file_name).unwrap_or_default();
-    if is_shell_ui(&class, &exe_file) || is_desktop(&class) {
+    if is_never_an_app(&class, &exe_file) {
         return None;
     }
     let hwnd = h.0 as isize;
