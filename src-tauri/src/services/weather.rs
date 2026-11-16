@@ -153,9 +153,12 @@ impl Fetcher for HttpFetcher {
     }
 }
 
-/// Where to ask about: the configured city first, else whatever `geolocate` finds.
+/// Where to ask about: the configured city first, else whatever `geolocate` finds, rounded to
+/// 2 decimals (~1 km, plenty for the weather) so the device's precise position never leaves
+/// the PC.
 pub fn resolve_location(city: Option<&City>, geolocate: impl FnOnce() -> Option<(f64, f64)>) -> Option<(f64, f64)> {
-    city.map(|c| (c.lat, c.lon)).or_else(geolocate)
+    let coarse = |v: f64| (v * 100.0).round() / 100.0;
+    city.map(|c| (c.lat, c.lon)).or_else(|| geolocate().map(|(lat, lon)| (coarse(lat), coarse(lon))))
 }
 
 /// Backoff bookkeeping plus the state machine for one refresh.
@@ -531,6 +534,18 @@ mod tests {
         assert_eq!(resolve_location(Some(&city), never), Some((1.0, 2.0)));
         assert_eq!(resolve_location(None, || Some((3.0, 4.0))), Some((3.0, 4.0)));
         assert_eq!(resolve_location(None, || None), None);
+    }
+
+    // Final review P1: the device position leaves the PC only to ~1 km.
+    #[test]
+    fn geolocated_coordinates_are_rounded_to_two_decimals() {
+        assert_eq!(resolve_location(None, || Some((24.687731, 46.721852))), Some((24.69, 46.72)));
+        assert_eq!(resolve_location(None, || Some((-33.868820, -151.209296))), Some((-33.87, -151.21)));
+        let url = forecast_url(24.69, 46.72, TempUnit::C);
+        assert!(url.contains("latitude=24.69&longitude=46.72&"), "{url}");
+        // A chosen city is a public place: used as given.
+        let city = City { name: "Riyadh".into(), lat: 24.68773, lon: 46.72185 };
+        assert_eq!(resolve_location(Some(&city), || None), Some((24.68773, 46.72185)));
     }
 
     #[test]
