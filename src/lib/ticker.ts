@@ -52,6 +52,11 @@ export function useMinute(): Date {
   return useSyncExternalStore(subscribe, getSnapshot);
 }
 
+/** The current hour (0-23): re-renders only when the hour changes, not at every minute. */
+export function useHour(): number {
+  return useSyncExternalStore(subscribe, () => getSnapshot().getHours());
+}
+
 /** Dev and test only: pin the clock to `at` (null resumes the live clock). */
 export function freezeMinute(at: Date | null): void {
   frozen = at;

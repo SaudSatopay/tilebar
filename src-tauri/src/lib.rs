@@ -41,7 +41,7 @@ fn init_tracing(prefix: &str) -> Option<WorkerGuard> {
     Some(guard)
 }
 
-/// Any panic restores the taskbar first (spec §5.3), then reports as usual.
+/// Any panic restores the taskbar first (spec Â§5.3), then reports as usual.
 fn install_panic_hook() {
     let report = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -150,6 +150,7 @@ pub fn run() {
                 Arc::new(services::battery::BatteryService::default()),
                 Arc::new(services::audio::AudioService),
                 Arc::new(services::radios::RadiosService),
+                Arc::new(services::screentime::ScreenTimeService),
             ];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
@@ -174,6 +175,7 @@ pub fn run() {
             }
             RunEvent::ExitRequested { .. } => shell::taskbar::quit_and_restore(app),
             RunEvent::Exit => {
+                services::screentime::flush_and_stop();
                 shell::appbar::APPBAR.unregister();
                 drop(LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner).take());
             }

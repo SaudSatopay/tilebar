@@ -1,5 +1,5 @@
 import { formatDuration } from '../../lib/format';
-import { useMinute } from '../../lib/ticker';
+import { useHour } from '../../lib/ticker';
 import t from '../tile.module.css';
 import s from './Tile.module.css';
 import type { ScreenTimeToday } from './types';
@@ -9,7 +9,7 @@ const HOURS = Array.from({ length: 24 }, (_, h) => h);
 const MIN_SCALE_SECS = 1200;
 
 export function Tile({ data }: { data: ScreenTimeToday | undefined }) {
-  const hour = useMinute().getHours();
+  const hour = useHour();
   const hourly = data?.hourly ?? [];
   const scale = Math.max(MIN_SCALE_SECS, ...hourly);
   return (

@@ -3,6 +3,7 @@ pub mod battery;
 pub mod claude;
 pub mod media;
 pub mod radios;
+pub mod screentime;
 pub mod weather;
 
 use crate::emit::SnapshotStore;
