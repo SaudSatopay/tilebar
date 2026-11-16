@@ -10,6 +10,7 @@ pub mod input;
 pub mod keys;
 pub mod ms_settings;
 pub mod msgwindow;
+pub mod startup_timing;
 pub mod taskbar;
 pub mod watchdog;
 
@@ -51,6 +52,7 @@ pub fn setup(app: &App) -> anyhow::Result<()> {
     appbar::APPBAR.register(hwnd, Edge::Bottom);
     appbar::APPBAR.reposition();
     dock_window::show_no_activate(hwnd);
+    startup_timing::log_dock_shown();
     // After the show above, so its first evaluation decides the dock's visibility.
     fullscreen::start(
         app.handle().clone(),
