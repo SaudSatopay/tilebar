@@ -71,6 +71,8 @@ pub struct TrackedWindow {
     pub hwnd: isize,
     /// AUMID if present, else the lowercase exe path.
     pub app_key: String,
+    /// As of the last enumeration or probe (eligibility needs a title); not shown, so title
+    /// changes are not followed.
     pub title: String,
     pub exe_path: Option<String>,
     /// As of the last enumeration; [`AppsService::windows_for`] reads it live.
@@ -149,12 +151,15 @@ impl Service for AppsService {
         }
         let (tx, rx) = mpsc::channel();
         // Shell messages reach the worker through its own channel, which also carries Refresh
-        // and Stop. The forwarder ends at the first message after the worker is gone.
+        // and Stop; only those it uses are forwarded (see `wakes_worker`). The forwarder ends
+        // at the first forwarded message after the worker is gone.
         let shell = msgwindow::subscribe();
         let forward = tx.clone();
+        let windows = self.windows.clone();
         std::thread::Builder::new().name("apps-shell".into()).spawn(move || {
+            let tracked = |h: isize| windows.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|w| w.hwnd == h);
             for msg in shell {
-                if forward.send(Event::Shell(msg)).is_err() {
+                if wakes_worker(&msg, tracked) && forward.send(Event::Shell(msg)).is_err() {
                     break;
                 }
             }
@@ -189,12 +194,29 @@ enum Event {
     Stop,
 }
 
+/// Whether a shell message is one the worker acts on. Titles aren't shown, so a tracked
+/// window's title change (`HSHELL_REDRAW`) or flash never wakes it: browsers and music players
+/// retitle constantly. An untracked window's still does, since it may just have become
+/// eligible (e.g. got its first title). Messages the apps never use are dropped too.
+fn wakes_worker(msg: &ShellMsg, tracked: impl Fn(isize) -> bool) -> bool {
+    match *msg {
+        ShellMsg::ShellHook(code, hwnd) => match code {
+            HSHELL_WINDOWCREATED | HSHELL_WINDOWDESTROYED | HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED
+            | HSHELL_WINDOWREPLACED | HSHELL_MONITORCHANGED => true,
+            HSHELL_REDRAW | HSHELL_FLASH => !tracked(hwnd),
+            _ => false,
+        },
+        ShellMsg::Foreground(_) | ShellMsg::DisplayChanged | ShellMsg::TaskbarCreated => true,
+        _ => false,
+    }
+}
+
 /// What one burst of events asks for.
 #[derive(Default)]
 struct Batch {
     /// Re-enumerate every window (created, destroyed, activated, replaced, display changes).
     enumerate: bool,
-    /// Windows whose title changed or that flashed: refresh just those.
+    /// Untracked windows that redrew or flashed: probe just those for eligibility.
     redraw: Vec<isize>,
     /// Foreground changes, in order.
     foreground: Vec<isize>,
@@ -316,14 +338,13 @@ impl Worker {
         *windows = enumerate::merge_windows(&windows, fresh);
     }
 
-    /// Refreshes the title of tracked windows among `hwnds`, and adds untracked ones that are
-    /// eligible, without a full enumeration.
+    /// Adds the untracked windows among `hwnds` that are eligible, without a full enumeration.
+    /// Tracked ones are left as they are (titles aren't shown, so they aren't refreshed).
     fn update_some(&self, hwnds: impl Iterator<Item = isize>) {
         let mut windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         for h in hwnds {
-            match windows.iter_mut().find(|w| w.hwnd == h) {
-                Some(w) => w.title = enumerate::window_title(h),
-                None => windows.extend(enumerate::probe(h)),
+            if !windows.iter().any(|w| w.hwnd == h) {
+                windows.extend(enumerate::probe(h));
             }
         }
     }
@@ -503,6 +524,38 @@ mod tests {
         assert_eq!(b.foreground, vec![1, 2]);
         assert!(b.display && b.enumerate && b.publish);
         assert!(!batch(vec![Event::Refresh, Event::Stop]).1);
+    }
+
+    // Final review P2: titles aren't shown, so title churn must not wake the worker.
+    #[test]
+    fn a_tracked_windows_title_change_or_flash_never_reaches_the_worker() {
+        let tracked = |h: isize| h == 7;
+        assert!(!wakes_worker(&ShellMsg::ShellHook(HSHELL_REDRAW, 7), tracked));
+        assert!(!wakes_worker(&ShellMsg::ShellHook(HSHELL_FLASH, 7), tracked));
+        // An untracked window may just have become eligible (e.g. got its first title).
+        assert!(wakes_worker(&ShellMsg::ShellHook(HSHELL_REDRAW, 8), tracked));
+        assert!(wakes_worker(&ShellMsg::ShellHook(HSHELL_FLASH, 8), tracked));
+    }
+
+    #[test]
+    fn only_messages_the_apps_use_reach_the_worker() {
+        let tracked = |h: isize| h == 7;
+        for code in [HSHELL_WINDOWCREATED, HSHELL_WINDOWDESTROYED, HSHELL_WINDOWACTIVATED, HSHELL_RUDEAPPACTIVATED, HSHELL_WINDOWREPLACED, HSHELL_MONITORCHANGED] {
+            assert!(wakes_worker(&ShellMsg::ShellHook(code, 7), tracked), "code {code:#x}");
+        }
+        assert!(wakes_worker(&ShellMsg::Foreground(7), tracked));
+        assert!(wakes_worker(&ShellMsg::DisplayChanged, tracked));
+        assert!(wakes_worker(&ShellMsg::TaskbarCreated, tracked));
+        for msg in [
+            ShellMsg::LocationChange(7),
+            ShellMsg::Power(4),
+            ShellMsg::Session(7),
+            ShellMsg::AppBarPosChanged,
+            ShellMsg::EndSession,
+            ShellMsg::ShellHook(8, 0), // HSHELL_LANGUAGE
+        ] {
+            assert!(!wakes_worker(&msg, tracked), "{msg:?}");
+        }
     }
 
     #[test]
