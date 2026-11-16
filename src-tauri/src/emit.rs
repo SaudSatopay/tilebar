@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tauri::{AppHandle, Emitter, State};
 
 /// Latest published payload per event name, so a window that opens late can
@@ -47,38 +47,55 @@ impl<T: PartialEq + Clone> ChangeGate<T> {
     }
 }
 
-/// Publishes state to the frontend only when it changes, and records it in the
-/// snapshot store.
-pub struct ChangeEmitter<T> {
-    app: AppHandle,
+/// AppHandle-free publish path: serialize, then under one lock decide, record the
+/// snapshot and hand the JSON to `sink`. Holding the lock across all three keeps
+/// gate, snapshot and the emitted value consistent under concurrent emits.
+struct Publisher<T> {
     event: &'static str,
     store: SnapshotStore,
     gate: Mutex<ChangeGate<T>>,
 }
 
+impl<T: Serialize + PartialEq + Clone> Publisher<T> {
+    fn new(event: &'static str, store: SnapshotStore) -> Self {
+        Publisher { event, store, gate: Mutex::new(ChangeGate::default()) }
+    }
+
+    fn publish(&self, value: T, sink: impl FnOnce(&'static str, &serde_json::Value)) {
+        let json = match serde_json::to_value(&value) {
+            Ok(j) => j,
+            Err(e) => {
+                tracing::warn!("serialize failed for {}: {e}", self.event);
+                return;
+            }
+        };
+        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if !gate.should_emit(&value) {
+            return;
+        }
+        self.store.set(self.event, json.clone());
+        sink(self.event, &json);
+    }
+}
+
+/// Publishes state to the frontend only when it changes, and records it in the
+/// snapshot store.
+pub struct ChangeEmitter<T> {
+    app: AppHandle,
+    publisher: Publisher<T>,
+}
+
 impl<T: Serialize + PartialEq + Clone> ChangeEmitter<T> {
     pub fn new(app: AppHandle, event: &'static str, store: SnapshotStore) -> Self {
-        ChangeEmitter { app, event, store, gate: Mutex::new(ChangeGate::default()) }
+        ChangeEmitter { app, publisher: Publisher::new(event, store) }
     }
 
     pub fn emit(&self, value: T) {
-        let changed = match self.gate.lock() {
-            Ok(mut g) => g.should_emit(&value),
-            Err(_) => true,
-        };
-        if !changed {
-            return;
-        }
-        match serde_json::to_value(&value) {
-            Ok(json) => self.store.set(self.event, json),
-            Err(e) => {
-                tracing::warn!("snapshot serialize failed for {}: {e}", self.event);
-                return;
+        self.publisher.publish(value, |event, json| {
+            if let Err(e) = self.app.emit(event, json) {
+                tracing::warn!("emit {event} failed: {e}");
             }
-        }
-        if let Err(e) = self.app.emit(self.event, &value) {
-            tracing::warn!("emit {} failed: {e}", self.event);
-        }
+        });
     }
 }
 #[cfg(test)]
@@ -108,5 +125,49 @@ mod tests {
         assert!(s.get("widget:x").is_none());
         s.set("widget:x", serde_json::json!({"a": 1}));
         assert_eq!(s.get("widget:x"), Some(serde_json::json!({"a": 1})));
+    }
+
+    struct Unserializable;
+    impl PartialEq for Unserializable {
+        fn eq(&self, _: &Self) -> bool { true }
+    }
+    impl Clone for Unserializable {
+        fn clone(&self) -> Self { Unserializable }
+    }
+    impl Serialize for Unserializable {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("nope"))
+        }
+    }
+
+    #[test]
+    fn publish_stores_snapshot_emits_json_and_suppresses_repeats() {
+        let store = SnapshotStore::default();
+        let p = Publisher::new("widget:t", store.clone());
+        let mut sent = Vec::new();
+        p.publish(5, |e, j| sent.push((e, j.clone())));
+        p.publish(5, |e, j| sent.push((e, j.clone())));
+        p.publish(6, |e, j| sent.push((e, j.clone())));
+        assert_eq!(sent, vec![("widget:t", serde_json::json!(5)), ("widget:t", serde_json::json!(6))]);
+        assert_eq!(store.get("widget:t"), Some(serde_json::json!(6)));
+    }
+
+    #[test]
+    fn serialization_failure_does_not_advance_the_gate() {
+        let store = SnapshotStore::default();
+        let p = Publisher::new("widget:u", store.clone());
+        let mut called = false;
+        p.publish(Unserializable, |_, _| called = true);
+        assert!(!called);
+        assert!(store.get("widget:u").is_none());
+        assert!(p.gate.lock().unwrap().last.is_none());
+    }
+
+    #[test]
+    fn emitter_with_app_handle_drops_cleanly() {
+        // Constructing/dropping AppHandle-dependent types in the test exe must load
+        // (guards the Common-Controls manifest in build.rs).
+        let e: Option<ChangeEmitter<i32>> = None;
+        drop(e);
     }
 }

@@ -10,7 +10,7 @@ use tauri::Manager;
 fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let appender = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix("tilebar")
+        .filename_prefix(config::APP_NAME.to_lowercase())
         .filename_suffix("log")
         .max_log_files(7)
         .build(config::data_dir().join("logs"))

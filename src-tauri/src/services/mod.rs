@@ -20,51 +20,61 @@ pub struct ServiceCtx {
 
 /// Starts only the services whose widget is present in `layout`.
 pub fn start_for_layout(layout: &[String], services: &[Arc<dyn Service>], ctx: &ServiceCtx) {
-    for svc in selected(layout, services) {
-        if let Err(e) = svc.start(ctx.clone()) {
+    start_selected(layout, services, |s| s.start(ctx.clone()));
+}
+
+/// Selection + start loop behind `start_for_layout`, with the actual start call
+/// injected. A failing service is logged and does not stop the others.
+fn start_selected(
+    layout: &[String],
+    services: &[Arc<dyn Service>],
+    mut start: impl FnMut(&dyn Service) -> anyhow::Result<()>,
+) {
+    for svc in services.iter().filter(|s| layout.iter().any(|id| id == s.widget_id())) {
+        if let Err(e) = start(svc.as_ref()) {
             tracing::error!("service {} failed to start: {e:#}", svc.widget_id());
         }
     }
 }
 
-/// The services whose widget id appears in `layout`.
-fn selected<'a>(layout: &[String], services: &'a [Arc<dyn Service>]) -> Vec<&'a Arc<dyn Service>> {
-    services.iter().filter(|s| layout.iter().any(|id| id == s.widget_id())).collect()
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
 
-    /// Fake service that records `start` calls. `start_for_layout` itself needs a
-    /// real AppHandle (Wry), so the layout filter is tested through `selected`,
-    /// which is exactly what `start_for_layout` iterates.
-    struct Fake {
-        id: &'static str,
-        started: Arc<Mutex<Vec<&'static str>>>,
-    }
+    struct Fake(&'static str);
     impl Service for Fake {
         fn widget_id(&self) -> &'static str {
-            self.id
+            self.0
         }
-        fn start(&self, ctx: ServiceCtx) -> anyhow::Result<()> {
-            std::mem::forget(ctx); // avoid linking AppHandle drop glue into the test exe
-            self.started.lock().unwrap().push(self.id);
-            Ok(())
+        fn start(&self, _ctx: ServiceCtx) -> anyhow::Result<()> {
+            unreachable!("tests start through the injected closure")
         }
         fn stop(&self) {}
     }
 
+    fn services(ids: &[&'static str]) -> Vec<Arc<dyn Service>> {
+        ids.iter().map(|id| Arc::new(Fake(id)) as Arc<dyn Service>).collect()
+    }
+
     #[test]
-    fn only_services_in_layout_are_selected() {
-        let started = Arc::new(Mutex::new(Vec::new()));
-        let services: Vec<Arc<dyn Service>> = vec![
-            Arc::new(Fake { id: "battery", started: started.clone() }),
-            Arc::new(Fake { id: "clock-weather", started: started.clone() }),
-        ];
+    fn only_services_in_layout_are_started() {
         let layout = vec!["battery".to_string(), "apps".to_string()];
-        let ids: Vec<_> = selected(&layout, &services).iter().map(|s| s.widget_id()).collect();
-        assert_eq!(ids, vec!["battery"]);
-        assert!(started.lock().unwrap().is_empty());
+        let mut started = Vec::new();
+        start_selected(&layout, &services(&["battery", "clock-weather"]), |s| {
+            started.push(s.widget_id());
+            Ok(())
+        });
+        assert_eq!(started, vec!["battery"]);
+    }
+
+    #[test]
+    fn a_failing_service_does_not_stop_the_others() {
+        let layout: Vec<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        let mut started = Vec::new();
+        start_selected(&layout, &services(&["a", "b", "c"]), |s| {
+            started.push(s.widget_id());
+            if s.widget_id() == "b" { Err(anyhow::anyhow!("boom")) } else { Ok(()) }
+        });
+        assert_eq!(started, vec!["a", "b", "c"]);
     }
 }

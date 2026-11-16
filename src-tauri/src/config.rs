@@ -46,11 +46,10 @@ pub enum TempUnit {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct WeatherSettings {
-    #[serde(default)]
     pub city: Option<City>,
-    #[serde(default)]
     pub unit: Option<TempUnit>,
 }
 
@@ -63,6 +62,7 @@ pub struct SavedTaskbar {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, TS)]
+#[serde(default)]
 #[ts(export)]
 pub struct Config {
     pub version: u32,
@@ -96,24 +96,36 @@ impl Config {
             .collect()
     }
 
-    /// Loads `config.json` from `dir`. Missing file -> defaults. Unparseable file ->
-    /// defaults, with the bad file preserved as `config.json.bad`.
+    /// Loads `config.json` from `dir`. A missing file gives defaults silently. Any
+    /// other failure (unreadable or unparseable) is logged and the file is moved to
+    /// `config.json.bad` so the next `save` can never destroy it; defaults are used.
     pub fn load(dir: &Path) -> Config {
         let path = dir.join("config.json");
         let text = match std::fs::read_to_string(&path) {
             Ok(t) => t,
-            Err(_) => return Config::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Config::default(),
+            Err(e) => {
+                tracing::error!("config.json unreadable ({e}); using defaults");
+                Self::set_aside(dir);
+                return Config::default();
+            }
         };
         match serde_json::from_str::<Config>(&text) {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!("config.json unreadable ({e}); using defaults");
-                let _ = std::fs::rename(&path, dir.join("config.json.bad"));
+                tracing::error!("config.json invalid ({e}); using defaults");
+                Self::set_aside(dir);
                 Config::default()
             }
         }
     }
 
+    fn set_aside(dir: &Path) {
+        let bad = dir.join("config.json.bad");
+        if let Err(e) = std::fs::rename(dir.join("config.json"), &bad) {
+            tracing::error!("could not back up config.json to {}: {e}", bad.display());
+        }
+    }
     /// Atomic save: write `config.json.tmp`, then rename over `config.json`.
     pub fn save(&self, dir: &Path) -> anyhow::Result<()> {
         std::fs::create_dir_all(dir)?;
@@ -176,5 +188,32 @@ mod tests {
         let v = serde_json::to_value(LaunchTarget::Path("C:\\a".into())).unwrap();
         assert_eq!(v, serde_json::json!({"path": "C:\\a"}));
         assert!(serde_json::to_value(Config::default()).unwrap().get("taskbar_mode").is_some());
+    }
+    #[test]
+    fn missing_newer_field_is_defaulted_and_others_kept() {
+        let d = tempdir().unwrap();
+        fs::write(
+            d.path().join("config.json"),
+            r#"{"version":1,"layout":["battery"],"launch_at_login":true}"#,
+        )
+        .unwrap();
+        let c = Config::load(d.path());
+        assert_eq!(c.layout, vec!["battery"]);
+        assert!(c.launch_at_login);
+        assert_eq!(c.taskbar_mode, TaskbarMode::HideCompletely);
+        assert!(c.pinned.is_empty());
+        assert!(!d.path().join("config.json.bad").exists());
+    }
+    #[test]
+    fn unreadable_file_is_preserved_not_overwritten_by_next_save() {
+        let d = tempdir().unwrap();
+        // A directory at config.json makes read_to_string fail with a non-NotFound error.
+        fs::create_dir(d.path().join("config.json")).unwrap();
+        fs::write(d.path().join("config.json").join("marker"), "x").unwrap();
+        let c = Config::load(d.path());
+        assert_eq!(c, Config::default());
+        assert!(d.path().join("config.json.bad").join("marker").exists());
+        c.save(d.path()).unwrap();
+        assert!(d.path().join("config.json.bad").join("marker").exists());
     }
 }
