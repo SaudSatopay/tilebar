@@ -12,6 +12,7 @@
 //! `set_focus()` are right here, and holding focus is what lets it close on an outside click.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -21,7 +22,9 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
 
+use crate::apps;
 use crate::emit::SnapshotStore;
+use crate::shell::dock_window;
 use crate::shell::geometry::Rect;
 
 const LABEL: &str = "popover";
@@ -87,6 +90,21 @@ pub fn anchor_to_screen(anchor: AnchorRect, origin: (i32, i32), scale: f64) -> R
     }
 }
 
+/// How long after the popover hid on focus loss a click on the same widget's tile still counts as
+/// the click that closed it. While the popover has focus our process owns the foreground, so a
+/// press on the dock activates the dock (its WebView2 takes focus on the press) and the popover
+/// hides on that press, before the tile's click arrives to toggle it.
+const BLUR_TOGGLE_WINDOW: Duration = Duration::from_millis(500);
+
+/// The widget whose popover last hid on focus loss, and when.
+static LAST_BLUR: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Whether a click on `widget`'s tile should leave the popover closed: `last_blur` (the widget
+/// that last hid on focus loss, and how long ago) says this click's own press just closed it.
+pub fn closed_by_this_click(last_blur: Option<(&str, Duration)>, widget: &str) -> bool {
+    matches!(last_blur, Some((w, ago)) if w == widget && ago <= BLUR_TOGGLE_WINDOW)
+}
+
 /// Logical size to whole physical px, rounded up so the content never clips.
 fn physical_size(width: f64, height: f64, scale: f64) -> (i32, i32) {
     ((width * scale).ceil() as i32, (height * scale).ceil() as i32)
@@ -108,6 +126,10 @@ fn window(app: &AppHandle) -> anyhow::Result<WebviewWindow> {
 /// Hides the popover when it loses focus (an outside click, Alt+Tab, another app opening).
 /// Tauri synthesizes `Focused` from the WebView2 controller's focus, so focus moving into the
 /// popover's own webview doesn't count as a loss. Without the window the dock runs on, popover-less.
+///
+/// A press on the dock is a focus loss too, and it leaves the dock as the foreground window
+/// ([`BLUR_TOGGLE_WINDOW`]): then the foreground goes back to the app that had it, as after a
+/// dock menu.
 pub fn setup(app: &App) {
     let popover = match window(app.handle()) {
         Ok(w) => w,
@@ -119,7 +141,11 @@ pub fn setup(app: &App) {
     let handle = app.handle().clone();
     popover.on_window_event(move |event| {
         if let WindowEvent::Focused(false) = event {
-            hide(&handle);
+            if let Some(widget) = hide(&handle) {
+                *LAST_BLUR.lock().unwrap_or_else(PoisonError::into_inner) = Some((widget, Instant::now()));
+                let dock = dock_window::hwnd().0 as isize;
+                apps::actions::hand_back_foreground(&handle, move |fg| fg == dock);
+            }
         }
     });
 }
@@ -135,6 +161,10 @@ pub fn show_popover(app: AppHandle, widget: String, anchor: AnchorRect) {
 }
 
 fn show(app: &AppHandle, widget: String, anchor: AnchorRect) -> anyhow::Result<()> {
+    let blur = LAST_BLUR.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if closed_by_this_click(blur.as_ref().map(|(w, at)| (w.as_str(), at.elapsed())), &widget) {
+        return Ok(());
+    }
     let visible = match current().as_ref() {
         Some(c) if c.widget == widget && !c.pending => None,
         Some(c) if c.pending => {
@@ -206,15 +236,15 @@ pub fn hide_popover(app: AppHandle) {
     hide(&app);
 }
 
-fn hide(app: &AppHandle) {
-    if current().take().is_none() {
-        return;
-    }
+/// Hides the popover; returns the widget it was showing, or `None` if it was already hidden.
+fn hide(app: &AppHandle) -> Option<String> {
+    let widget = current().take()?.widget;
     if let Ok(popover) = window(app) {
         if let Err(e) = popover.hide() {
             tracing::warn!("popover: hide failed: {e}");
         }
     }
+    Some(widget)
 }
 
 #[cfg(test)]
@@ -254,6 +284,17 @@ mod tests {
         let a = AnchorRect { x: 400.0, y: 3.0, width: 54.0, height: 54.0 };
         assert_eq!(anchor_to_screen(a, (460, 1014), 1.0), Rect { left: 860, top: 1017, right: 914, bottom: 1071 });
         assert_eq!(anchor_to_screen(a, (210, 981), 1.5), Rect { left: 810, top: 986, right: 891, bottom: 1067 });
+    }
+    #[test]
+    fn a_click_right_after_its_own_press_hid_the_popover_closes_it() {
+        // Pressing the tile hid the popover on focus loss; the click that follows must not reopen it.
+        let ms = Duration::from_millis;
+        assert!(closed_by_this_click(Some(("now-playing", ms(120))), "now-playing"));
+        assert!(closed_by_this_click(Some(("now-playing", ms(500))), "now-playing"));
+        // A later click, or a click on another popover tile (a switch), opens it.
+        assert!(!closed_by_this_click(Some(("now-playing", ms(501))), "now-playing"));
+        assert!(!closed_by_this_click(Some(("now-playing", ms(120))), "screen-time"));
+        assert!(!closed_by_this_click(None, "now-playing"));
     }
     #[test]
     fn content_size_rounds_up_to_whole_pixels() {
