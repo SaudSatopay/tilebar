@@ -12,8 +12,9 @@ import { cmd } from '../../lib/ipc';
 import t from '../tile.module.css';
 import s from './Tile.module.css';
 import type { AudioState } from './types';
+import { wheelSteps } from './wheel';
 
-/** Mouse wheel and arrow keys: ±2% (spec §2). */
+/** One wheel step (a mouse notch, or 100 units of touchpad scrolling) and arrow keys: ±2% (spec §2). */
 const STEP = 0.02;
 /** PageUp / PageDown. */
 const PAGE_STEP = 0.1;
@@ -82,6 +83,7 @@ function LiveAudio({ data }: { data: AudioState }) {
   // While dragging, the knob follows the pointer instead of the (slightly later) echo from Rust.
   const [dragLevel, setDragLevel] = useState<number | null>(null);
   const dragging = useRef(false);
+  const wheelAcc = useRef(0);
   const setVolumeThrottled = useFrameThrottledSetVolume();
 
   // Once the drag is over, the next report from Rust takes over again.
@@ -142,7 +144,10 @@ function LiveAudio({ data }: { data: AudioState }) {
     e.preventDefault();
   };
   const onWheel = (e: WheelEvent<HTMLDivElement>) => {
-    if (e.deltaY !== 0) nudge(e.deltaY < 0 ? STEP : -STEP);
+    const { acc, steps } = wheelSteps(wheelAcc.current, e.deltaY);
+    wheelAcc.current = acc;
+    // Scrolling up (negative deltaY) turns the volume up.
+    if (steps !== 0) nudge(-steps * STEP);
   };
 
   return (

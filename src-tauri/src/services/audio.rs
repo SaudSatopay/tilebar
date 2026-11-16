@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use serde::Serialize;
 use ts_rs::TS;
 use windows::core::{implement, HRESULT, PCWSTR};
-use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+use windows::Win32::Devices::FunctionDiscovery::{PKEY_Device_DeviceDesc, PKEY_Device_FriendlyName};
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -31,7 +31,7 @@ pub const EVENT: &str = "widget:audio-output";
 
 /// Shown when Windows has no output device at all.
 const NO_DEVICE_NAME: &str = "No output device";
-/// Shown when the device has no readable friendly name.
+/// Shown when the device has neither a readable description nor a friendly name.
 const UNNAMED_DEVICE: &str = "Audio output";
 
 /// Payload of `widget:audio-output`.
@@ -53,6 +53,27 @@ impl AudioState {
 /// A volume scalar limited to 0..=1 (NaN → 0).
 pub fn clamp_volume(level: f32) -> f32 {
     if level.is_nan() { 0.0 } else { level.clamp(0.0, 1.0) }
+}
+
+/// The tile's device name: the endpoint description ("Speakers", as in the reference), else
+/// its friendly name ("Speakers (Realtek(R) Audio)"), else a generic label. Blank counts as missing.
+fn device_label(desc: Option<&str>, friendly: Option<&str>) -> String {
+    fn usable(name: Option<&str>) -> Option<&str> {
+        name.map(str::trim).filter(|n| !n.is_empty())
+    }
+    usable(desc).or(usable(friendly)).unwrap_or(UNNAMED_DEVICE).to_string()
+}
+
+/// What a volume change writes to the endpoint: the clamped level, and whether to unmute
+/// (changing the volume while muted unmutes, as the Windows flyout and volume keys do).
+#[derive(Debug, PartialEq)]
+struct VolumeWrite {
+    level: f32,
+    unmute: bool,
+}
+
+fn volume_write(target: f32, muted: bool) -> VolumeWrite {
+    VolumeWrite { level: clamp_volume(target), unmute: muted }
 }
 
 /// `current + delta`, snapped to a whole percent (as the Windows flyout does) and clamped.
@@ -224,7 +245,7 @@ impl Endpoint {
                 let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
                 let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
                 volume.RegisterControlChangeNotify(callback)?;
-                Ok(Endpoint { name: friendly_name(&device), volume, callback: callback.clone() })
+                Ok(Endpoint { name: device_name(&device), volume, callback: callback.clone() })
             }
         };
         match bind() {
@@ -254,10 +275,22 @@ impl Endpoint {
         Ok(AudioState { device_name: self.name.clone(), volume: clamp_volume(self.volume()?), muted })
     }
 
+    /// Sets the volume, then unmutes if it was muted (`volume_write`). An unreadable mute state
+    /// is treated as unmuted, so the volume still changes.
     fn set_volume(&self, level: f32) {
         // SAFETY: audio thread, COM initialized; a null event context is allowed.
-        if let Err(e) = unsafe { self.volume.SetMasterVolumeLevelScalar(clamp_volume(level), std::ptr::null()) } {
-            tracing::warn!("audio: set volume failed: {e}");
+        unsafe {
+            let muted = self.volume.GetMute().map(|m| m.as_bool()).unwrap_or(false);
+            let write = volume_write(level, muted);
+            // Level first, then unmute: never a moment of sound at the old (maybe loud) level.
+            if let Err(e) = self.volume.SetMasterVolumeLevelScalar(write.level, std::ptr::null()) {
+                tracing::warn!("audio: set volume failed: {e}");
+            }
+            if write.unmute {
+                if let Err(e) = self.volume.SetMute(false, std::ptr::null()) {
+                    tracing::warn!("audio: unmute failed: {e}");
+                }
+            }
         }
     }
 
@@ -281,23 +314,28 @@ impl Drop for Endpoint {
     }
 }
 
-/// `PKEY_Device_FriendlyName` of the device, e.g. "Speakers (Realtek(R) Audio)".
-fn friendly_name(device: &IMMDevice) -> String {
-    // SAFETY: audio thread, COM initialized; the PROPVARIANT clears itself on drop.
-    let name = unsafe {
-        device
-            .OpenPropertyStore(STGM_READ)
-            .and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
-            .map(|value| value.to_string())
-    };
-    match name {
-        Ok(n) if !n.trim().is_empty() => n,
-        Ok(_) => UNNAMED_DEVICE.into(),
+/// The device's display name (`device_label`): `PKEY_Device_DeviceDesc` ("Speakers"), falling
+/// back to `PKEY_Device_FriendlyName` ("Speakers (Realtek(R) Audio)").
+fn device_name(device: &IMMDevice) -> String {
+    // SAFETY: audio thread, COM initialized; each PROPVARIANT clears itself on drop.
+    let store = match unsafe { device.OpenPropertyStore(STGM_READ) } {
+        Ok(store) => store,
         Err(e) => {
-            tracing::warn!("audio: reading the device name failed: {e}");
-            UNNAMED_DEVICE.into()
+            tracing::warn!("audio: opening the device properties failed: {e}");
+            return device_label(None, None);
         }
-    }
+    };
+    let read = |key: &PROPERTYKEY, what: &str| match unsafe { store.GetValue(key) } {
+        // A missing property reads as VT_EMPTY, i.e. "".
+        Ok(value) => Some(value.to_string()),
+        Err(e) => {
+            tracing::debug!("audio: reading the device {what} failed: {e}");
+            None
+        }
+    };
+    let desc = read(&PKEY_Device_DeviceDesc, "description");
+    let friendly = read(&PKEY_Device_FriendlyName, "friendly name");
+    device_label(desc.as_deref(), friendly.as_deref())
 }
 
 /// Volume/mute changes on the bound endpoint (from any source: keys, flyout, other apps).
@@ -343,7 +381,7 @@ impl IMMNotificationClient_Impl for DeviceEvents_Impl {
 
     fn OnPropertyValueChanged(&self, _id: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
         // A renamed device: rebinding re-reads the name (rare, and cheap).
-        if *key == PKEY_Device_FriendlyName {
+        if *key == PKEY_Device_DeviceDesc || *key == PKEY_Device_FriendlyName {
             let _ = self.tx.send(Msg::Rebind);
         }
         Ok(())
@@ -373,6 +411,36 @@ mod tests {
     fn nudge_stays_within_0_1() {
         assert_eq!(nudged(0.99, 0.02), 1.0);
         assert_eq!(nudged(0.01, -0.02), 0.0);
+    }
+
+    #[test]
+    fn device_label_prefers_the_short_description() {
+        assert_eq!(device_label(Some("Speakers"), Some("Speakers (Realtek(R) Audio)")), "Speakers");
+        assert_eq!(device_label(Some(" Headphones "), None), "Headphones");
+    }
+
+    #[test]
+    fn device_label_falls_back_to_the_friendly_name() {
+        assert_eq!(device_label(None, Some("Speakers (Realtek(R) Audio)")), "Speakers (Realtek(R) Audio)");
+        assert_eq!(device_label(Some("  "), Some("LG HDR 4K (NVIDIA)")), "LG HDR 4K (NVIDIA)");
+    }
+
+    #[test]
+    fn device_label_without_either_name_is_generic() {
+        assert_eq!(device_label(None, None), UNNAMED_DEVICE);
+        assert_eq!(device_label(Some(""), Some(" ")), UNNAMED_DEVICE);
+    }
+
+    #[test]
+    fn changing_the_volume_while_muted_unmutes() {
+        assert_eq!(volume_write(0.3, true), VolumeWrite { level: 0.3, unmute: true });
+        assert_eq!(volume_write(0.3, false), VolumeWrite { level: 0.3, unmute: false });
+    }
+
+    #[test]
+    fn volume_write_clamps_the_level() {
+        assert_eq!(volume_write(1.4, false).level, 1.0);
+        assert_eq!(volume_write(-0.1, true), VolumeWrite { level: 0.0, unmute: true });
     }
 
     #[test]

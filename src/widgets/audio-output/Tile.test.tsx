@@ -84,6 +84,15 @@ test('mouse wheel over the tile nudges the volume by 2%', async () => {
   );
 });
 
+test('a touchpad swipe of small deltas steps once per 100 units, not once per event', async () => {
+  render(<Tile data={audioOutput} />);
+  const tile = screen.getByText('Speakers');
+  // 25 events of -12 units = -300 units → exactly 3 steps up.
+  for (let i = 0; i < 25; i++) fireEvent.wheel(tile, { deltaY: -12 });
+  await waitFor(() => expect(calls).toHaveLength(3));
+  expect(calls).toEqual(Array(3).fill(['nudge_volume', { delta: 0.02 }]));
+});
+
 test('dragging the slider sets the volume at most once per animation frame', async () => {
   render(<Tile data={audioOutput} />);
   const slider = sliderWithRect();
