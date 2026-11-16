@@ -1,6 +1,9 @@
+import { cmd } from '../../lib/ipc';
 import t from '../tile.module.css';
 import s from './Tile.module.css';
 import type { BatteryState } from './types';
+
+const BATTERY_SETTINGS = 'ms-settings:batterysaver';
 
 export function Tile({ data }: { data: BatteryState | undefined }) {
   if (!data) {
@@ -12,14 +15,18 @@ export function Tile({ data }: { data: BatteryState | undefined }) {
   }
   // No battery (desktop PC): the tile hides itself.
   if (!data.present) return null;
+  const label = `Battery ${data.percent}%${data.charging ? ', charging' : ''}`;
   return (
-    <div
-      className={`${t.tile} ${s.battery} ${s.filled} ${data.charging ? s.charging : ''}`}
-      title={`Battery ${data.percent}%${data.charging ? ', charging' : ''}`}
+    <button
+      type="button"
+      className={`${t.tile} ${t.bare} ${s.battery} ${s.filled} ${data.charging ? s.charging : ''}`}
+      title={label}
+      aria-label={label}
+      onClick={() => cmd.openSettings(BATTERY_SETTINGS).catch((err) => console.warn('open_settings failed', err))}
     >
       {data.charging && <Bolt />}
       <span className={s.value}>{data.percent}</span>
-    </div>
+    </button>
   );
 }
 

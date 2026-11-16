@@ -98,7 +98,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             emit::snapshot,
             shell::set_dock_content_width,
-            shell::quit_and_restore
+            shell::quit_and_restore,
+            shell::ms_settings::open_settings,
+            services::audio::set_volume,
+            services::audio::toggle_mute,
+            services::audio::nudge_volume
         ])
         .setup(move |app| {
             shell::setup(app)?;
@@ -107,8 +111,11 @@ pub fn run() {
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),
                 paused: paused.clone(),
             };
-            // Widget services are registered by later tasks.
-            let all: Vec<Arc<dyn services::Service>> = Vec::new();
+            // Widget services; later tasks add theirs to this list.
+            let all: Vec<Arc<dyn services::Service>> = vec![
+                Arc::new(services::battery::BatteryService::default()),
+                Arc::new(services::audio::AudioService),
+            ];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })

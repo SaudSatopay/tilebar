@@ -1,7 +1,10 @@
-import { render, screen } from '@testing-library/react';
-import { expect, test } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { afterEach, expect, test } from 'vitest';
 import { battery } from '../../test/fixtures';
 import { Tile } from './Tile';
+
+afterEach(() => clearMocks());
 
 test('shows the percentage and a bolt while charging', () => {
   render(<Tile data={battery} />);
@@ -24,4 +27,15 @@ test('neutral placeholder before data arrives', () => {
   const { container } = render(<Tile data={undefined} />);
   expect(container.querySelector('[data-state="placeholder"]')).not.toBeNull();
   expect(screen.queryByRole('img', { name: 'Charging' })).toBeNull();
+});
+
+test('click opens Windows battery settings', async () => {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return null;
+  });
+  render(<Tile data={battery} />);
+  fireEvent.click(screen.getByRole('button', { name: 'Battery 99%, charging' }));
+  await waitFor(() => expect(calls).toEqual([['open_settings', { uri: 'ms-settings:batterysaver' }]]));
 });
