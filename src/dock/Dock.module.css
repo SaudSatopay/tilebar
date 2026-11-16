@@ -1,0 +1,32 @@
+.dock {
+  display: flex;
+  align-items: center;
+  gap: var(--tile-gap);
+  width: max-content;
+  /* Set by Dock.tsx to the screen width minus the side margins Rust keeps; past it the apps
+     section scrolls (spec §5.4). */
+  max-width: var(--dock-max-width, none);
+  height: var(--dock-height);
+  box-sizing: border-box;
+  padding: var(--dock-padding-y) var(--dock-padding-x);
+  /* Glass v1: a flat CSS tint over the unblurred desktop (spec §6). No backdrop-filter. */
+  background: var(--dock-bg);
+  border-radius: var(--dock-radius);
+  box-shadow: inset 0 0 0 1px var(--dock-rim);
+  color: var(--text-1);
+  font-family: var(--font-text);
+  white-space: nowrap;
+  cursor: default;
+}
+
+.slot {
+  display: contents;
+}
+
+/* Start alone, when every tile renders nothing; spaced like the apps section's Start. */
+.fallback {
+  display: flex;
+  align-items: center;
+  height: var(--tile-height);
+  padding: 0 5px;
+}

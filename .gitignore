@@ -19,3 +19,5 @@ src-tauri/gen/schemas/
 .idea/
 .DS_Store
 Thumbs.db
+dist-ssr
+*.local

@@ -1,0 +1,100 @@
+/* Fixed 306 × 112 card: art on the left, text and controls on the right. */
+.card {
+  display: grid;
+  grid-template-columns: 88px 180px;
+  column-gap: 14px;
+  padding: 12px;
+}
+
+.art {
+  display: block;
+  width: 88px;
+  height: 88px;
+  border-radius: 10px;
+  object-fit: cover;
+  box-shadow: 0 0 0 1px rgb(255 255 255 / 0.08);
+}
+
+/* No session or no art: the tile's grooved disc. */
+.disc {
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.6px rgb(255 255 255 / 0.28);
+  background:
+    radial-gradient(circle, rgb(255 255 255 / 0.22) 0 6px, #1b1b1e 7px 17px, transparent 18px),
+    repeating-radial-gradient(circle, #1d1d21 0 2px, #26262b 2px 4px);
+}
+
+.body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding-top: 3px;
+}
+
+.title,
+.artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 20px;
+  color: var(--text-1);
+}
+
+.artist {
+  min-height: 18px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--text-2);
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: auto;
+}
+
+.button {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  color: var(--text-1);
+}
+
+.button:hover:not(:disabled) {
+  background: var(--chip-fill);
+}
+
+.button:disabled {
+  opacity: 0.35;
+}
+
+.play,
+.play:hover:not(:disabled) {
+  width: 38px;
+  height: 38px;
+  background: rgb(255 255 255 / 0.92);
+  color: #101214;
+}
+
+/* The play triangle's visual center sits left of its box. */
+.playGlyph {
+  margin-left: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .button {
+    transition: transform 120ms ease-out;
+  }
+
+  .button:active:not(:disabled) {
+    transform: scale(0.92);
+  }
+}

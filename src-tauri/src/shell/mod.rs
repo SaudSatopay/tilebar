@@ -1,0 +1,131 @@
+//! Windows shell integration: the dock window, its AppBar band, the shell message thread, and
+//! hiding the Windows taskbar safely.
+
+pub mod appbar;
+pub mod dock_window;
+pub mod fullscreen;
+pub mod geometry;
+pub mod idle;
+pub mod keys;
+pub mod ms_settings;
+pub mod msgwindow;
+pub mod startup_timing;
+pub mod taskbar;
+pub mod watchdog;
+
+use std::sync::{Mutex, PoisonError};
+
+use anyhow::Context;
+use tauri::{App, AppHandle, Manager};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SC_TASKLIST, WM_SYSCOMMAND};
+
+use crate::config::{self, Config};
+use geometry::{Edge, Rect};
+use msgwindow::ShellMsg;
+
+impl From<RECT> for Rect {
+    fn from(r: RECT) -> Self {
+        Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+    }
+}
+
+impl From<Rect> for RECT {
+    fn from(r: Rect) -> Self {
+        RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+    }
+}
+
+/// Shell setup, in order: message thread (with the synchronous end-session restore), dock
+/// subclass, taskbar hide (crash recovery, watchdog, saved state first), AppBar + first
+/// placement, then show the dock without activating it.
+pub fn setup(app: &App) -> anyhow::Result<()> {
+    msgwindow::start()?;
+    // Runs inside WM_ENDSESSION, before Windows may end the process.
+    msgwindow::set_end_session_handler(taskbar::emergency_restore);
+    spawn_shell_listener()?;
+    let dock = app.get_webview_window("dock").context("dock window missing")?;
+    let hwnd = dock_window::install(&dock)?;
+    hide_taskbar(app);
+    appbar::APPBAR.register(hwnd, Edge::Bottom);
+    appbar::APPBAR.reposition();
+    dock_window::show_no_activate(hwnd);
+    startup_timing::log_dock_shown();
+    // After the show above, so its first evaluation decides the dock's visibility.
+    fullscreen::start(
+        app.handle().clone(),
+        app.state::<crate::emit::SnapshotStore>().inner().clone(),
+        app.state::<crate::services::Paused>().inner().clone(),
+    )?;
+    Ok(())
+}
+
+/// Hides the taskbar per the config. A failure leaves the taskbar visible and the dock running.
+fn hide_taskbar(app: &App) {
+    let state = app.state::<Mutex<Config>>();
+    let mut cfg = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Err(e) = taskbar::startup(&mut cfg, &config::data_dir()) {
+        tracing::error!("taskbar left visible: {e:#}");
+    }
+}
+
+/// Re-reserves and re-places the dock after taskbar or display changes, and re-registers and
+/// re-hides after an Explorer restart. DPI changes request repositions from Tauri's
+/// `ScaleFactorChanged` (`lib.rs`) and the dock subclass.
+fn spawn_shell_listener() -> std::io::Result<()> {
+    let rx = msgwindow::subscribe();
+    std::thread::Builder::new().name("shell-listener".into()).spawn(move || {
+        for msg in rx {
+            match msg {
+                ShellMsg::AppBarPosChanged | ShellMsg::DisplayChanged => appbar::request_reposition(),
+                ShellMsg::TaskbarCreated => msgwindow::run_on_msg_thread(Box::new(on_taskbar_created)),
+                _ => {}
+            }
+        }
+    })?;
+    Ok(())
+}
+
+/// A new Explorer has no AppBars, has dropped auto-hide, and has new tray windows.
+fn on_taskbar_created() {
+    tracing::info!("TaskbarCreated: Explorer restarted");
+    let hwnd = dock_window::hwnd();
+    if !hwnd.is_invalid() {
+        appbar::APPBAR.register(hwnd, Edge::Bottom);
+        appbar::APPBAR.reposition();
+    }
+    if let Some(mode) = taskbar::hidden_mode() {
+        taskbar::rehide(mode);
+    }
+}
+
+/// The dock's measured content width in DIPs (CSS px); re-centers the dock window to it.
+#[tauri::command]
+pub fn set_dock_content_width(width: f64) {
+    if !width.is_finite() || width <= 0.0 {
+        tracing::warn!("set_dock_content_width: ignoring {width}");
+        return;
+    }
+    msgwindow::run_on_msg_thread(Box::new(move || appbar::APPBAR.set_content_width(width)));
+}
+
+/// The Start button: toggles the Start menu with `SC_TASKLIST` posted to the (hidden) taskbar
+/// (spec §14). Only if that can't be sent, it taps the Windows key instead.
+#[tauri::command]
+pub fn start_menu() {
+    let tray = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok().filter(|h| !h.is_invalid());
+    let posted = tray.is_some_and(|tray| {
+        unsafe { PostMessageW(Some(tray), WM_SYSCOMMAND, WPARAM(SC_TASKLIST as usize), LPARAM(0)) }.is_ok()
+    });
+    if !posted {
+        tracing::warn!("start_menu: no Shell_TrayWnd to post SC_TASKLIST to; pressing the Windows key");
+        keys::press_win();
+    }
+}
+
+/// Restores the Windows taskbar and quits (`taskbar::quit_and_restore`).
+#[tauri::command]
+pub fn quit_and_restore(app: AppHandle) {
+    taskbar::quit_and_restore(&app);
+}

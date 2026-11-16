@@ -1,0 +1,28 @@
+/* The shared tile box. Tiles add their own class for size and layout. */
+.tile {
+  position: relative;
+  flex: none;
+  box-sizing: border-box;
+  height: var(--tile-height);
+  border-radius: var(--tile-radius);
+  background: var(--tile-fill);
+  box-shadow: inset 0 0 0 1px var(--tile-border);
+  overflow: hidden;
+}
+
+/* Waiting for the first payload. */
+.tile[data-state="placeholder"] {
+  color: var(--text-3);
+}
+
+/* Reset for buttons inside tiles. */
+.bare {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: default;
+}

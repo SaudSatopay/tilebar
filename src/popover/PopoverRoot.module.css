@@ -1,0 +1,17 @@
+/* The popover's glass: the dock's glass family, darker and more opaque so its text holds
+   4.5:1 over a white window (spec §6). The window is sized to this panel. */
+.panel {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: max-content;
+  box-sizing: border-box;
+  background: var(--popover-bg);
+  --text-3: var(--popover-text-3);
+  border-radius: var(--dock-radius);
+  box-shadow: inset 0 0 0 1px var(--dock-rim);
+  color: var(--text-1);
+  font-family: var(--font-text);
+  overflow: hidden;
+  cursor: default;
+}

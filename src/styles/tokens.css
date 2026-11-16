@@ -1,0 +1,48 @@
+/* Theme tokens: a theme is a token set (spec §6). Geometry is measured from
+   docs/reference/dock-reference-full.png and scaled to the 60 px dock window. */
+:root {
+  /* Dock frame */
+  --dock-height: 60px;
+  --dock-radius: 18px;
+  --dock-padding-y: 3px;
+  --dock-padding-x: 5px;
+  /* Glass v1: flat tint, no blur (spec §6, §14). 0.40 matches the reference's darkening between
+     tiles; text sits on tiles, whose fill brings the total behind text to ~0.53 (≈ 0.47 + 0.14). */
+  --dock-bg: rgb(14 28 32 / 0.40);
+  --dock-rim: rgb(255 255 255 / 0.07);
+  /* Popover glass: the dock's tint, darker and more opaque, since the popover floats over any
+     window (on a light one the dock's tint went mid-grey). Over white it is ~rgb(50 62 65):
+     text-1 11:1, text-2 5.1:1, and the popover's tertiary text, raised from 0.45, 4.9:1. */
+  --popover-bg: rgb(14 28 32 / 0.85);
+  --popover-text-3: rgb(255 255 255 / 0.58);
+
+  /* Tiles */
+  --tile-gap: 6px;
+  --tile-height: 54px;
+  --tile-radius: 13px;
+  --tile-fill: rgb(0 0 0 / 0.22);
+  --tile-border: rgb(255 255 255 / 0.05);
+  --chip-fill: rgb(255 255 255 / 0.1);
+
+  /* Text */
+  --text-1: #fff;
+  --text-2: rgb(255 255 255 / 0.6);
+  --text-3: rgb(255 255 255 / 0.45);
+  --font-text: "Segoe UI Variable Text", "Segoe UI", sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  /* Type sizes are measured per tile and live in each Tile.module.css. */
+
+  /* Colors */
+  --accent: #0a84ff;
+  --battery-a: #5ec9fc;
+  --battery-b: #188dfe;
+  --usage-green: #30d158;
+  --weekday-red: #ff453a;
+  --claude-orange: #d97757;
+  --claude-glyph: rgb(24 44 46);
+  --start-fill: #2f2e30;
+  --running-dot: #2b8ff7;
+  --app-hover: rgb(255 255 255 / 0.06);
+  --app-active: rgb(255 255 255 / 0.1);
+  --watch-blue: #1f7ff2;
+}

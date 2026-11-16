@@ -1,0 +1,51 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Dock } from "./dock/Dock";
+import { PopoverRoot } from "./popover/PopoverRoot";
+import { SettingsRoot } from "./settings/SettingsRoot";
+import "./styles/tokens.css";
+import "./styles/global.css";
+
+function windowLabel(): string {
+  try {
+    return getCurrentWindow().label;
+  } catch {
+    return "dock"; // a plain browser on the Vite dev server (no Tauri)
+  }
+}
+
+/** Dev-only mock mode: `?mock=1` in the URL, or VITE_MOCK=1 for the Tauri window (its URL is fixed). */
+function mockRequested(): boolean {
+  return new URLSearchParams(location.search).get("mock") === "1" || import.meta.env.VITE_MOCK === "1";
+}
+
+async function main() {
+  const label = windowLabel();
+  let root: React.ReactNode;
+  if (label === "popover") {
+    root = <PopoverRoot />;
+  } else if (label === "settings") {
+    root = <SettingsRoot />;
+  } else {
+    let mockData: Record<string, unknown> | undefined;
+    // `import.meta.env.DEV` is false in builds, so the fixtures never reach the bundle.
+    if (import.meta.env.DEV && mockRequested()) {
+      const [fixtures, ticker, format] = await Promise.all([
+        import("./test/fixtures"),
+        import("./lib/ticker"),
+        import("./lib/format"),
+      ]);
+      // Reproduce the reference exactly: its clock, and US formatting ("Oct 11", "PM").
+      format.setFormatLocale("en-US");
+      ticker.freezeMinute(fixtures.MOCK_NOW);
+      mockData = fixtures.mockData;
+    }
+    root = <Dock mockData={mockData} />;
+  }
+  ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
+    <React.StrictMode>{root}</React.StrictMode>,
+  );
+}
+
+void main();
