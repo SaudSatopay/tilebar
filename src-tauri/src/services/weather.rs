@@ -56,6 +56,11 @@ impl WeatherState {
     }
 }
 
+/// The unit the user's region defaults to; Settings shows it while none is chosen.
+pub fn region_default_unit() -> TempUnit {
+    default_unit(&platform::region())
+}
+
 /// Fahrenheit for the US, Liberia and Myanmar; Celsius everywhere else.
 pub fn default_unit(locale_region: &str) -> TempUnit {
     match locale_region.to_ascii_uppercase().as_str() {
@@ -241,7 +246,6 @@ pub struct WeatherService {
 impl WeatherService {
     /// Asks the loop to re-check now. Settings calls this after updating the managed config;
     /// the loop only goes to the network if the city or unit really changed.
-    #[allow(dead_code)] // Task 16 (update_settings) is the caller
     pub fn notify(&self) {
         if let Some(tx) = self.tx.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
             let _ = tx.send(Msg::Wake);

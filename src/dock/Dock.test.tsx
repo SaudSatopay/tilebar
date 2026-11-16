@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { DEFAULT_LAYOUT } from '../widgets/registry';
@@ -91,4 +91,20 @@ test('mock data replaces IPC for every tile', async () => {
   expect(screen.getByText('99')).toBeInTheDocument();
   await waitFor(() => expect(calls.some(([c]) => c === 'set_dock_content_width')).toBe(true));
   expect(calls.some(([c]) => c === 'snapshot')).toBe(false);
+});
+
+test('right-click on the dock pops the native menu', async () => {
+  const { container } = render(<Dock layout={['battery']} />);
+  const notPrevented = fireEvent.contextMenu(container.querySelector('[data-widget="battery"]') as Element);
+  expect(notPrevented).toBe(false); // the webview's own menu is suppressed
+  await waitFor(() => expect(calls.map(([c]) => c)).toContain('show_dock_menu'));
+});
+
+test('a tile that handled its own right-click keeps the dock menu away', async () => {
+  const { container } = render(<Dock layout={['battery']} />);
+  const tile = container.querySelector('[data-widget="battery"]') as HTMLElement;
+  tile.addEventListener('contextmenu', (e) => e.preventDefault());
+  fireEvent.contextMenu(tile);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
 });

@@ -1,6 +1,7 @@
 mod config;
 mod emit;
 mod services;
+mod settings;
 mod shell;
 
 use std::process::ExitCode;
@@ -94,6 +95,8 @@ pub fn run() {
         // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .on_menu_event(|app, event| settings::on_menu_event(app, event.id().as_ref()))
         .manage(snapshots.clone())
         .manage(services::Paused(paused.clone()))
         .manage(claude.clone())
@@ -104,10 +107,17 @@ pub fn run() {
             shell::set_dock_content_width,
             shell::quit_and_restore,
             services::claude::refresh_claude,
-            services::weather::search_city
+            services::weather::search_city,
+            settings::get_settings,
+            settings::update_settings,
+            settings::open_settings,
+            settings::show_dock_menu
         ])
         .setup(move |app| {
             shell::setup(app)?;
+            // Release builds only: a dev build must not register its debug exe to start at login.
+            #[cfg(not(debug_assertions))]
+            settings::init_launch_at_login(app.handle());
             let ctx = services::ServiceCtx {
                 app: app.handle().clone(),
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),

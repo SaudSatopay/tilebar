@@ -3,7 +3,7 @@ import ReactDOM from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Dock } from "./dock/Dock";
 import { PopoverRoot } from "./PopoverRoot";
-import { SettingsRoot } from "./SettingsRoot";
+import { SettingsRoot } from "./settings/SettingsRoot";
 import "./styles/tokens.css";
 import "./styles/global.css";
 

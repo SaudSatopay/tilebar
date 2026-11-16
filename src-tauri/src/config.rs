@@ -84,6 +84,9 @@ pub struct Config {
     pub taskbar_mode: TaskbarMode,
     pub weather: WeatherSettings,
     pub launch_at_login: bool,
+    /// Launch-at-login was switched on once by the first successful run; after that only the
+    /// user changes it, so turning it off stays off.
+    pub launch_at_login_initialized: bool,
     pub saved_taskbar: Option<SavedTaskbar>,
 }
 
@@ -96,6 +99,7 @@ impl Default for Config {
             taskbar_mode: TaskbarMode::default(),
             weather: WeatherSettings::default(),
             launch_at_login: false,
+            launch_at_login_initialized: false,
             saved_taskbar: None,
         }
     }

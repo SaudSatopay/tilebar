@@ -1,5 +1,6 @@
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, expect, test } from 'vitest';
 import { freezeMinute } from '../../lib/ticker';
 import { MOCK_NOW, weather } from '../../test/fixtures';
 import { Tile } from './Tile';
@@ -27,12 +28,16 @@ test('neutral placeholder before weather arrives: the clock still shows', () => 
 });
 
 test('no location: a "Set city" button that opens Settings, no temperature', () => {
-  const open = vi.spyOn(console, 'info').mockImplementation(() => {});
+  const calls: string[] = [];
+  mockIPC((name) => {
+    calls.push(name);
+    return null;
+  });
   render(<Tile data={{ status: 'no_location', temp: null, unit: 'c', code: null, is_day: true }} />);
   expect(screen.queryByText(/°/)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Set city' }));
-  expect(open).toHaveBeenCalledOnce();
-  open.mockRestore();
+  expect(calls).toEqual(['open_settings']);
+  clearMocks();
 });
 
 test('offline keeps the last value, dimmed', () => {

@@ -1,4 +1,6 @@
-/** "Set city" opens Settings. The Settings window arrives with Task 16; until then this only logs. */
+import { cmd } from '../../lib/ipc';
+
+/** "Set city" opens the Settings window. */
 export function openSettings(): void {
-  console.info('weather: open Settings (not available yet)');
+  cmd.openSettings().catch((err) => console.warn('open_settings failed', err));
 }
