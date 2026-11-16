@@ -17,7 +17,7 @@ use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTI
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    PostMessageW, RegisterClassExW, RegisterWindowMessageW, EVENT_OBJECT_LOCATIONCHANGE,
+    PostMessageW, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_POPUP,
@@ -33,8 +33,8 @@ pub enum ShellMsg {
     TaskbarCreated,
     /// `WM_DISPLAYCHANGE`.
     DisplayChanged,
-    /// A shell-hook message (`HSHELL_*` code, `lParam`). Only after someone calls
-    /// `RegisterShellHookWindow(msg_hwnd())` (Task 8).
+    /// A shell-hook message (`HSHELL_*` code, `lParam`; for window events the HWND). The
+    /// window registers itself with `RegisterShellHookWindow` at startup.
     ShellHook(u32, isize),
     /// `WM_POWERBROADCAST` event (`PBT_*`).
     Power(u32),
@@ -169,6 +169,10 @@ fn thread_main(ready: Sender<Result<isize, String>>) {
     unsafe {
         if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
             tracing::warn!("WTSRegisterSessionNotification failed: {e}");
+        }
+        // Window created / destroyed / activated / redraw / flash, as `ShellMsg::ShellHook`.
+        if !RegisterShellHookWindow(hwnd).as_bool() {
+            tracing::warn!("RegisterShellHookWindow failed: {}", windows::core::Error::from_thread());
         }
         // Out-of-context hooks are delivered through this thread's message loop.
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;

@@ -1,6 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { AnchorRect } from './bindings/AnchorRect';
+import type { City } from './bindings/City';
 import type { MediaCmd } from './bindings/MediaCmd';
+import type { SettingsPatch } from './bindings/SettingsPatch';
+import type { SettingsView } from './bindings/SettingsView';
 
 /** Latest published payload for an event, or null if nothing has been emitted yet. */
 export function snapshot<T>(event: string): Promise<T | null> {
@@ -40,6 +43,36 @@ export function mediaCommand(cmd: MediaCmd): Promise<void> {
   return invoke<void>('media_command', { cmd });
 }
 
+/** Polls Claude plan usage now, even when idle (the Claude popover's Refresh button). */
+export function refreshClaude(): Promise<void> {
+  return invoke<void>('refresh_claude');
+}
+
+/** Cities matching a name (at most 5), for the Settings city picker. */
+export function searchCity(q: string): Promise<City[]> {
+  return invoke<City[]>('search_city', { q });
+}
+
+/** Current settings, for the Settings window. */
+export function getSettings(): Promise<SettingsView> {
+  return invoke<SettingsView>('get_settings');
+}
+
+/** Applies the changed fields and returns the settings as they now are. Rejects with a message. */
+export function updateSettings(patch: SettingsPatch): Promise<SettingsView> {
+  return invoke<SettingsView>('update_settings', { patch });
+}
+
+/** Shows the Settings window (created on first use). */
+export function openSettings(): Promise<void> {
+  return invoke<void>('open_settings');
+}
+
+/** Pops the dock's native right-click menu at the cursor. */
+export function showDockMenu(): Promise<void> {
+  return invoke<void>('show_dock_menu');
+}
+
 /** Typed command wrappers; later tasks add entries here. */
 export const cmd = {
   snapshot,
@@ -49,4 +82,10 @@ export const cmd = {
   hidePopover,
   setPopoverContentSize,
   mediaCommand,
+  refreshClaude,
+  searchCity,
+  getSettings,
+  updateSettings,
+  openSettings,
+  showDockMenu,
 };

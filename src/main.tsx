@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Dock } from "./dock/Dock";
 import { DockStateProvider } from "./lib/dockState";
 import { PopoverRoot } from "./popover/PopoverRoot";
-import { SettingsRoot } from "./SettingsRoot";
+import { SettingsRoot } from "./settings/SettingsRoot";
 import "./styles/tokens.css";
 import "./styles/global.css";
 

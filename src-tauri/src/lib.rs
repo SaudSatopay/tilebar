@@ -1,8 +1,10 @@
+mod apps;
 mod config;
 mod dockimg;
 mod emit;
 mod popover;
 mod services;
+mod settings;
 mod shell;
 
 use std::process::ExitCode;
@@ -90,13 +92,20 @@ pub fn run() {
     // One flag for services and the fullscreen watcher: managed for the shell, cloned into ServiceCtx.
     let paused = Arc::new(AtomicBool::new(false));
 
+    let claude = Arc::new(services::claude::ClaudeService::default());
+    let weather = Arc::new(services::weather::WeatherService::default());
     tauri::Builder::default()
         // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .on_menu_event(|app, event| settings::on_menu_event(app, event.id().as_ref()))
         .manage(snapshots.clone())
         .manage(services::Paused(paused.clone()))
+        .manage(claude.clone())
+        .manage(weather.clone())
         .manage(Mutex::new(cfg.clone()))
+        // `http://dockimg.localhost/{icon,art}/<hash>.png`, registered once here (see `dockimg`).
         .register_asynchronous_uri_scheme_protocol(dockimg::SCHEME, dockimg::handle)
         .invoke_handler(tauri::generate_handler![
             emit::snapshot,
@@ -105,18 +114,34 @@ pub fn run() {
             popover::show_popover,
             popover::hide_popover,
             popover::set_popover_content_size,
-            services::media::media_command
+            services::media::media_command,
+            services::claude::refresh_claude,
+            services::weather::search_city,
+            settings::get_settings,
+            settings::update_settings,
+            settings::open_settings,
+            settings::show_dock_menu
         ])
         .setup(move |app| {
             shell::setup(app)?;
             popover::setup(app);
+            // Release builds only: a dev build must not register its debug exe to start at login.
+            #[cfg(not(debug_assertions))]
+            settings::init_launch_at_login(app.handle());
             let ctx = services::ServiceCtx {
                 app: app.handle().clone(),
                 snapshots: app.state::<emit::SnapshotStore>().inner().clone(),
                 paused: paused.clone(),
             };
-            // Widget services are registered by later tasks.
-            let all: Vec<Arc<dyn services::Service>> = vec![Arc::new(services::media::MediaService::default())];
+            let apps = Arc::new(apps::AppsService::new());
+            // Managed so the apps commands can reach its windows and last foreground window.
+            app.manage(apps.clone());
+            let all: Vec<Arc<dyn services::Service>> = vec![
+                apps,
+                claude.clone(),
+                weather.clone(),
+                Arc::new(services::media::MediaService::default()),
+            ];
             services::start_for_layout(&cfg.layout, &all, &ctx);
             Ok(())
         })

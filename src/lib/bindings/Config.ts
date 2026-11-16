@@ -4,4 +4,14 @@ import type { SavedTaskbar } from "./SavedTaskbar";
 import type { TaskbarMode } from "./TaskbarMode";
 import type { WeatherSettings } from "./WeatherSettings";
 
-export type Config = { version: number, layout: Array<string>, pinned: Array<PinnedApp>, taskbar_mode: TaskbarMode, weather: WeatherSettings, launch_at_login: boolean, saved_taskbar: SavedTaskbar | null, };
+export type Config = { version: number, layout: Array<string>, pinned: Array<PinnedApp>, 
+/**
+ * Whether `pinned` was ever seeded from Windows' taskbar pins (first run only), so an
+ * emptied list stays empty.
+ */
+pins_seeded: boolean, taskbar_mode: TaskbarMode, weather: WeatherSettings, launch_at_login: boolean, 
+/**
+ * Launch-at-login was switched on once by the first successful run; after that only the
+ * user changes it, so turning it off stays off.
+ */
+launch_at_login_initialized: boolean, saved_taskbar: SavedTaskbar | null, };

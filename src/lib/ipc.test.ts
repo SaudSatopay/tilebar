@@ -48,3 +48,24 @@ test('popover commands pass the widget, anchor and content size through', async 
 test('mediaCommand invokes media_command with the command', async () => {
   expect(await recorded(() => cmd.mediaCommand('play_pause'))).toEqual([['media_command', { cmd: 'play_pause' }]]);
 });
+
+test('refreshClaude invokes refresh_claude with no args', async () => {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return null;
+  });
+  await cmd.refreshClaude();
+  expect(calls).toEqual([['refresh_claude', {}]]);
+});
+
+test('searchCity invokes search_city with the query and returns the cities', async () => {
+  const calls: Array<[string, unknown]> = [];
+  const city = { name: 'Riyadh, Saudi Arabia', lat: 24.7, lon: 46.7 };
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return [city];
+  });
+  expect(await cmd.searchCity('riy')).toEqual([city]);
+  expect(calls).toEqual([['search_city', { q: 'riy' }]]);
+});

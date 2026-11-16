@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
+import { type MouseEvent, useLayoutEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
 import { cmd } from '../lib/ipc';
 import { useWidgetState } from '../lib/useWidgetState';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
@@ -34,7 +34,12 @@ export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
   const defs = layout.map((id) => registry[id]).filter((d): d is WidgetDef => d !== undefined);
 
   return (
-    <div ref={ref} className={styles.dock} onPointerDown={closePopoverUnlessOnPopoverTile}>
+    <div
+      ref={ref}
+      className={styles.dock}
+      onPointerDown={closePopoverUnlessOnPopoverTile}
+      onContextMenu={onContextMenu}
+    >
       {defs.map((def) => (
         <TileSlot key={def.id} def={def} mockData={mockData} />
       ))}
@@ -80,6 +85,13 @@ function TileSlot({ def, mockData }: { def: WidgetDef; mockData?: Record<string,
       )}
     </div>
   );
+}
+
+/** Right-click outside tiles that own a menu (they call preventDefault) pops the native dock menu. */
+function onContextMenu(e: MouseEvent) {
+  if (e.defaultPrevented) return;
+  e.preventDefault();
+  cmd.showDockMenu().catch((err) => console.warn('show_dock_menu failed', err));
 }
 
 function LiveTile({ def }: { def: WidgetDef }) {

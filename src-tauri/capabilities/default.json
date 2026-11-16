@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the dock and popover windows",
-  "windows": ["dock", "popover"],
+  "description": "Capability for the dock, popover and settings windows",
+  "windows": ["dock", "popover", "settings"],
   "permissions": [
     "core:default",
     "opener:default"

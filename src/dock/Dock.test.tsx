@@ -123,3 +123,19 @@ test('pressing anywhere on the dock but a popover tile closes the popover', () =
   fireEvent.pointerDown(tile(container, 'battery'));
   expect(calls.filter(([c]) => c === 'hide_popover')).toEqual([['hide_popover', {}]]);
 });
+
+test('right-click on the dock pops the native menu', async () => {
+  const { container } = render(<Dock layout={['battery']} />);
+  const notPrevented = fireEvent.contextMenu(container.querySelector('[data-widget="battery"]') as Element);
+  expect(notPrevented).toBe(false); // the webview's own menu is suppressed
+  await waitFor(() => expect(calls.map(([c]) => c)).toContain('show_dock_menu'));
+});
+
+test('a tile that handled its own right-click keeps the dock menu away', async () => {
+  const { container } = render(<Dock layout={['battery']} />);
+  const tile = container.querySelector('[data-widget="battery"]') as HTMLElement;
+  tile.addEventListener('contextmenu', (e) => e.preventDefault());
+  fireEvent.contextMenu(tile);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
+});

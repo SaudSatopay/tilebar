@@ -1,60 +1,56 @@
 import { formatCountdown, formatResetDay, formatTokens } from '../../lib/format';
 import { useMinute } from '../../lib/ticker';
 import t from '../tile.module.css';
+import { Bar, percent, statusMessage } from './shared';
 import s from './Tile.module.css';
-import type { ClaudeUsage, Limit } from './types';
+import type { ClaudeUsage } from './types';
 
-/** Session and weekly plan limits plus the week's most-used model. Status variants: Task 15. */
+/**
+ * Session and weekly plan limits plus the week's most-used model. When signed out or the token
+ * has expired a one-line hint replaces the numbers; after a failed refresh the last numbers stay,
+ * dimmed, with a small warning dot.
+ */
 export function Tile({ data }: { data: ClaudeUsage | undefined }) {
   const now = useMinute().getTime();
+  const message = data ? statusMessage(data.status) : null;
+  const failed = data?.status === 'error';
   const session = data?.session ?? null;
   const weekly = data?.weekly ?? null;
   const top = data?.top_model ?? null;
   return (
-    <div className={`${t.tile} ${s.claude}`} data-state={data ? undefined : 'placeholder'}>
+    <div
+      className={`${t.tile} ${s.claude}`}
+      data-state={data ? (failed ? 'error' : undefined) : 'placeholder'}
+    >
       <span className={s.glyph}>
         <Sparkle />
       </span>
-      <div className={s.grid}>
-        <span className={s.label}>Session</span>
-        <Bar label="Session" limit={session} />
-        <span className={s.meta}>{session ? formatCountdown(session.resets_at, now) : ''}</span>
-        <span className={s.value}>{percent(session)}</span>
+      {message ? (
+        <span className={s.message}>{message}</span>
+      ) : (
+        <div className={`${s.grid} ${failed ? s.dimmed : ''}`}>
+          <span className={s.label}>Session</span>
+          <Bar label="Session" limit={session} />
+          <span className={s.meta}>{session ? formatCountdown(session.resets_at, now) : ''}</span>
+          <span className={s.value}>{percent(session)}</span>
 
-        <span className={s.label}>Weekly</span>
-        <Bar label="Weekly" limit={weekly} />
-        <span className={s.meta}>{weekly ? formatResetDay(weekly.resets_at) : ''}</span>
-        <span className={s.value}>{percent(weekly)}</span>
+          <span className={s.label}>Weekly</span>
+          <Bar label="Weekly" limit={weekly} />
+          <span className={s.meta}>{weekly ? formatResetDay(weekly.resets_at) : ''}</span>
+          <span className={s.value}>{percent(weekly)}</span>
 
-        <span className={s.label}>{top ? top.model : '–'}</span>
-        <span className={`${s.meta} ${s.wide}`}>most used</span>
-        <span className={s.value}>{top ? formatTokens(top.tokens) : '–'}</span>
-      </div>
+          <span className={s.label}>{top ? top.model : '–'}</span>
+          <span className={`${s.meta} ${s.wide}`}>most used</span>
+          <span className={s.value}>{top ? formatTokens(top.tokens) : '–'}</span>
+        </div>
+      )}
+      {failed && <span className={s.warn} role="img" aria-label="Couldn't refresh usage" />}
     </div>
   );
 }
 
-function percent(limit: Limit | null): string {
-  return limit ? `${Math.round(limit.percent)}%` : '–';
-}
-
-function Bar({ label, limit }: { label: string; limit: Limit | null }) {
-  const pct = limit ? Math.min(100, Math.max(0, Math.round(limit.percent))) : 0;
-  return (
-    <span
-      className={s.bar}
-      role="progressbar"
-      aria-label={label}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      aria-valuenow={pct}
-    >
-      <span className={s.barFill} style={{ width: `${pct}%` }} />
-    </span>
-  );
-}
-
-// Original sparkle: twelve evenly spaced, round-capped rays of three lengths around a solid core.
+// Original sparkle (the same artwork as sparkle.svg, drawn inline so it takes the glyph color):
+// twelve evenly spaced, round-capped rays of three lengths around a solid core.
 const RAYS = Array.from({ length: 12 }, (_, i) => {
   const a = (i * 30 - 90) * (Math.PI / 180);
   const r = [13, 10.6, 11.8][i % 3];

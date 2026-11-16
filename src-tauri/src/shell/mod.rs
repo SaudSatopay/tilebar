@@ -5,6 +5,7 @@ pub mod appbar;
 pub mod dock_window;
 pub mod fullscreen;
 pub mod geometry;
+pub mod idle;
 pub mod msgwindow;
 pub mod taskbar;
 pub mod watchdog;
