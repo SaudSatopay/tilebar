@@ -18,7 +18,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use anyhow::Context;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE};
 use windows::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, WaitForSingleObject, CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW,
     DETACHED_PROCESS, INFINITE, PROCESS_CREATION_FLAGS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -76,11 +76,20 @@ pub enum Action {
     ShowTrays,
 }
 
+/// Whether a saved state belongs to the run this watchdog watched (`watched_pid`). 0 is a
+/// config written before the field existed, which can only be that run's.
+fn owned_by(saved: &SavedTaskbar, watched_pid: u32) -> bool {
+    saved.pid == watched_pid || saved.pid == 0
+}
+
 /// Decides the watchdog's action. A known unclean state is restored whatever the exit code;
-/// a known clean one is left alone. Without one, an unclean exit (non-zero or unknown code)
-/// still gets its trays shown: a run that hid them may have died before anything was read.
-pub fn action(saved: SavedState, exit_code: Option<u32>) -> Action {
+/// a known clean one is left alone, and so is one another run saved (a newer run owns the
+/// taskbar now; its own watchdog covers it). Without one, an unclean exit (non-zero or
+/// unknown code) still gets its trays shown: a run that hid them may have died before anything
+/// was read.
+pub fn action(saved: SavedState, exit_code: Option<u32>, watched_pid: u32) -> Action {
     match saved {
+        SavedState::Saved(Some(s)) if !owned_by(&s, watched_pid) => Action::Nothing,
         SavedState::Saved(Some(s)) if taskbar::watchdog_should_restore(Some(&s)) => Action::Restore(s),
         SavedState::Saved(Some(_)) => Action::Nothing,
         SavedState::Saved(None) | SavedState::Unknown if exit_code == Some(0) => Action::Nothing,
@@ -149,10 +158,11 @@ fn command(flag: &str, pid: u32, extra: PROCESS_CREATION_FLAGS) -> anyhow::Resul
 /// Waits for process `pid` to exit, then acts per [`action`].
 pub fn run(pid: u32) {
     tracing::info!("watchdog: watching process {pid}");
-    let exit_code = wait_for_exit(pid);
+    // Kept open until the end (after the restored-marker is written), so `pid` can't be reused.
+    let (exit_code, process) = wait_for_exit(pid);
     let dir = config::data_dir();
     let saved = read_saved(&dir);
-    let action = action(saved, exit_code);
+    let action = action(saved, exit_code, pid);
     tracing::info!("watchdog: process {pid} exited (code {exit_code:X?}); {action:?}");
     match action {
         Action::Nothing => {}
@@ -175,31 +185,42 @@ pub fn run(pid: u32) {
             );
         }
     }
+    drop(process);
 }
 
-/// Waits for `pid` to exit; its exit code, or `None` if it can't be had (then it is treated as
-/// unclean).
-fn wait_for_exit(pid: u32) -> Option<u32> {
+/// An open process handle, closed on drop. While it is open Windows can't hand the process's
+/// pid to a new process, so a new run can't save its state under the same pid before the
+/// `watchdog-restored-<pid>` marker is written (the marker would then wrongly tell that run's
+/// next start that the taskbar was already restored).
+struct ProcessHandle(HANDLE);
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Waits for `pid` to exit. Returns its exit code, or `None` if it can't be had (then it is
+/// treated as unclean), and the still-open handle (see [`ProcessHandle`]).
+fn wait_for_exit(pid: u32) -> (Option<u32>, Option<ProcessHandle>) {
     let process = match unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(p) => p,
+        Ok(p) => ProcessHandle(p),
         Err(e) => {
             // Most likely it is already gone.
             tracing::warn!("watchdog: can't open process {pid} ({e}); treating it as exited");
-            return None;
+            return (None, None);
         }
     };
     let mut code = 0u32;
     let got = unsafe {
-        WaitForSingleObject(process, INFINITE);
-        let got = GetExitCodeProcess(process, &mut code);
-        let _ = CloseHandle(process);
-        got
+        WaitForSingleObject(process.0, INFINITE);
+        GetExitCodeProcess(process.0, &mut code)
     };
     match got {
-        Ok(()) => Some(code),
+        Ok(()) => (Some(code), Some(process)),
         Err(e) => {
             tracing::warn!("watchdog: no exit code for {pid} ({e})");
-            None
+            (None, Some(process))
         }
     }
 }
@@ -238,8 +259,10 @@ mod tests {
         list.iter().map(|s| s.to_string()).collect()
     }
 
+    const WATCHED: u32 = 9;
+
     fn saved(hidden: bool, clean: bool) -> SavedTaskbar {
-        SavedTaskbar { was_autohide: true, hidden_by_us: hidden, clean_shutdown: clean, pid: 9 }
+        SavedTaskbar { was_autohide: true, hidden_by_us: hidden, clean_shutdown: clean, pid: WATCHED }
     }
 
     #[test]
@@ -261,27 +284,43 @@ mod tests {
     #[test]
     fn known_unclean_state_is_restored_whatever_the_exit_code() {
         for code in [Some(0), Some(1), Some(0xC000_013A), None] {
-            assert_eq!(action(SavedState::Saved(Some(saved(true, false))), code), Action::Restore(saved(true, false)));
+            assert_eq!(action(SavedState::Saved(Some(saved(true, false))), code, WATCHED), Action::Restore(saved(true, false)));
         }
     }
 
     #[test]
     fn known_clean_state_is_left_alone() {
         for code in [Some(0), Some(1), None] {
-            assert_eq!(action(SavedState::Saved(Some(saved(false, true))), code), Action::Nothing);
-            assert_eq!(action(SavedState::Saved(Some(saved(true, true))), code), Action::Nothing);
+            assert_eq!(action(SavedState::Saved(Some(saved(false, true))), code, WATCHED), Action::Nothing);
+            assert_eq!(action(SavedState::Saved(Some(saved(true, true))), code, WATCHED), Action::Nothing);
         }
     }
 
     #[test]
     fn unknown_state_shows_trays_only_after_an_unclean_exit() {
         // C1: an unreadable config must not mean "nothing to restore".
-        assert_eq!(action(SavedState::Unknown, Some(1)), Action::ShowTrays);
-        assert_eq!(action(SavedState::Unknown, Some(0xFFFF_FFFF)), Action::ShowTrays);
-        assert_eq!(action(SavedState::Unknown, None), Action::ShowTrays);
-        assert_eq!(action(SavedState::Unknown, Some(0)), Action::Nothing);
-        assert_eq!(action(SavedState::Saved(None), Some(1)), Action::ShowTrays);
-        assert_eq!(action(SavedState::Saved(None), Some(0)), Action::Nothing);
+        assert_eq!(action(SavedState::Unknown, Some(1), WATCHED), Action::ShowTrays);
+        assert_eq!(action(SavedState::Unknown, Some(0xFFFF_FFFF), WATCHED), Action::ShowTrays);
+        assert_eq!(action(SavedState::Unknown, None, WATCHED), Action::ShowTrays);
+        assert_eq!(action(SavedState::Unknown, Some(0), WATCHED), Action::Nothing);
+        assert_eq!(action(SavedState::Saved(None), Some(1), WATCHED), Action::ShowTrays);
+        assert_eq!(action(SavedState::Saved(None), Some(0), WATCHED), Action::Nothing);
+    }
+
+    // Final review W1: only the watched run's state (or a pre-pid one) is restored.
+    #[test]
+    fn a_state_saved_by_another_run_is_left_to_that_run() {
+        let newer = SavedTaskbar { pid: WATCHED + 1, ..saved(true, false) };
+        for code in [Some(0), Some(1), None] {
+            assert_eq!(action(SavedState::Saved(Some(newer.clone())), code, WATCHED), Action::Nothing);
+        }
+    }
+
+    #[test]
+    fn a_state_without_a_pid_is_restored() {
+        // Configs written before `pid` existed load with 0: restore as before.
+        let legacy = SavedTaskbar { pid: 0, ..saved(true, false) };
+        assert_eq!(action(SavedState::Saved(Some(legacy.clone())), Some(1), WATCHED), Action::Restore(legacy));
     }
 
     #[test]
