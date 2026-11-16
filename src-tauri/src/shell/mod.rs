@@ -1,14 +1,20 @@
-//! Windows shell integration: the dock window, its AppBar band and the shell message thread.
+//! Windows shell integration: the dock window, its AppBar band, the shell message thread, and
+//! hiding the Windows taskbar safely.
 
 pub mod appbar;
 pub mod dock_window;
 pub mod geometry;
 pub mod msgwindow;
+pub mod taskbar;
+pub mod watchdog;
+
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::Context;
-use tauri::{App, Manager};
+use tauri::{App, AppHandle, Manager};
 use windows::Win32::Foundation::RECT;
 
+use crate::config::{self, Config};
 use geometry::{Edge, Rect};
 use msgwindow::ShellMsg;
 
@@ -24,31 +30,60 @@ impl From<Rect> for RECT {
     }
 }
 
-/// Shell setup, in order: message thread, dock subclass, AppBar + first placement, then show
-/// the dock without activating it.
+/// Shell setup, in order: message thread (with the synchronous end-session restore), dock
+/// subclass, taskbar hide (crash recovery, watchdog, saved state first), AppBar + first
+/// placement, then show the dock without activating it.
 pub fn setup(app: &App) -> anyhow::Result<()> {
     msgwindow::start()?;
-    spawn_reposition_listener()?;
+    // Runs inside WM_ENDSESSION, before Windows may end the process.
+    msgwindow::set_end_session_handler(taskbar::emergency_restore);
+    spawn_shell_listener()?;
     let dock = app.get_webview_window("dock").context("dock window missing")?;
     let hwnd = dock_window::install(&dock)?;
+    hide_taskbar(app);
     appbar::APPBAR.register(hwnd, Edge::Bottom);
     appbar::APPBAR.reposition();
     dock_window::show_no_activate(hwnd);
     Ok(())
 }
 
-/// Re-reserves and re-places the dock after taskbar or display changes. DPI changes request
-/// repositions from Tauri's `ScaleFactorChanged` (`lib.rs`) and the dock subclass.
-fn spawn_reposition_listener() -> std::io::Result<()> {
+/// Hides the taskbar per the config. A failure leaves the taskbar visible and the dock running.
+fn hide_taskbar(app: &App) {
+    let state = app.state::<Mutex<Config>>();
+    let mut cfg = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Err(e) = taskbar::startup(&mut cfg, &config::data_dir()) {
+        tracing::error!("taskbar left visible: {e:#}");
+    }
+}
+
+/// Re-reserves and re-places the dock after taskbar or display changes, and re-registers and
+/// re-hides after an Explorer restart. DPI changes request repositions from Tauri's
+/// `ScaleFactorChanged` (`lib.rs`) and the dock subclass.
+fn spawn_shell_listener() -> std::io::Result<()> {
     let rx = msgwindow::subscribe();
-    std::thread::Builder::new().name("shell-reposition".into()).spawn(move || {
+    std::thread::Builder::new().name("shell-listener".into()).spawn(move || {
         for msg in rx {
-            if matches!(msg, ShellMsg::AppBarPosChanged | ShellMsg::DisplayChanged) {
-                appbar::request_reposition();
+            match msg {
+                ShellMsg::AppBarPosChanged | ShellMsg::DisplayChanged => appbar::request_reposition(),
+                ShellMsg::TaskbarCreated => msgwindow::run_on_msg_thread(Box::new(on_taskbar_created)),
+                _ => {}
             }
         }
     })?;
     Ok(())
+}
+
+/// A new Explorer has no AppBars, has dropped auto-hide, and has new tray windows.
+fn on_taskbar_created() {
+    tracing::info!("TaskbarCreated: Explorer restarted");
+    let hwnd = dock_window::hwnd();
+    if !hwnd.is_invalid() {
+        appbar::APPBAR.register(hwnd, Edge::Bottom);
+        appbar::APPBAR.reposition();
+    }
+    if let Some(mode) = taskbar::hidden_mode() {
+        taskbar::rehide(mode);
+    }
 }
 
 /// The dock's measured content width in DIPs (CSS px); re-centers the dock window to it.
@@ -59,4 +94,10 @@ pub fn set_dock_content_width(width: f64) {
         return;
     }
     msgwindow::run_on_msg_thread(Box::new(move || appbar::APPBAR.set_content_width(width)));
+}
+
+/// Restores the Windows taskbar and quits (`taskbar::quit_and_restore`).
+#[tauri::command]
+pub fn quit_and_restore(app: AppHandle) {
+    taskbar::quit_and_restore(&app);
 }

@@ -3,15 +3,23 @@ mod emit;
 mod services;
 mod shell;
 
+use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use tauri::{Manager, RunEvent, WindowEvent};
+use tracing_appender::non_blocking::WorkerGuard;
 
-/// Daily-rolling log files in `<data dir>\logs`, keeping the last 7.
-fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+pub use shell::watchdog::Role as WatchdogRole;
+
+/// Keeps the log writer alive until `RunEvent::Exit`, where dropping it flushes the last lines
+/// (Tauri's event loop ends the process without returning from `run`).
+static LOG_GUARD: Mutex<Option<WorkerGuard>> = Mutex::new(None);
+
+/// Daily-rolling log files `<prefix>.<date>.log` in `<data dir>\logs`, keeping the last 7.
+fn init_tracing(prefix: &str) -> Option<WorkerGuard> {
     let appender = tracing_appender::rolling::Builder::new()
         .rotation(tracing_appender::rolling::Rotation::DAILY)
-        .filename_prefix(config::APP_NAME.to_lowercase())
+        .filename_prefix(prefix)
         .filename_suffix("log")
         .max_log_files(7)
         .build(config::data_dir().join("logs"))
@@ -29,18 +37,46 @@ fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     Some(guard)
 }
 
+/// Any panic restores the taskbar first (spec §5.3), then reports as usual.
+fn install_panic_hook() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        shell::taskbar::emergency_restore();
+        report(info);
+    }));
+}
+
+/// The watchdog role these process arguments ask for (`--watchdog <pid>` and its launcher);
+/// `None` means run the app.
+pub fn watchdog_role(args: impl IntoIterator<Item = String>) -> Option<WatchdogRole> {
+    shell::watchdog::role(args)
+}
+
+/// Runs a watchdog role instead of the app; Tauri is never started.
+pub fn run_watchdog(role: WatchdogRole) -> ExitCode {
+    let _log_guard = init_tracing("watchdog");
+    shell::watchdog::run_role(role)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _log_guard = init_tracing();
+    *LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner) = init_tracing(&config::APP_NAME.to_lowercase());
+    install_panic_hook();
     let cfg = config::Config::load(&config::data_dir());
     let snapshots = emit::SnapshotStore::default();
 
     tauri::Builder::default()
+        // First: a second instance exits inside this plugin's setup, before ours touches the taskbar.
         .plugin(tauri_plugin_single_instance::init(|_app, _args, _cwd| {}))
         .plugin(tauri_plugin_opener::init())
         .manage(snapshots.clone())
         .manage(Mutex::new(cfg.clone()))
-        .invoke_handler(tauri::generate_handler![emit::snapshot, shell::set_dock_content_width])
+        .invoke_handler(tauri::generate_handler![
+            emit::snapshot,
+            shell::set_dock_content_width,
+            shell::quit_and_restore
+        ])
         .setup(move |app| {
             shell::setup(app)?;
             let ctx = services::ServiceCtx {
@@ -55,7 +91,7 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app, event| match event {
+        .run(|app, event| match event {
             // Fires inside tao's WM_DPICHANGED, before tao resizes the dock; the dock subclass
             // requests another reposition after that resize.
             RunEvent::WindowEvent { label, event: WindowEvent::ScaleFactorChanged { .. }, .. }
@@ -63,7 +99,19 @@ pub fn run() {
             {
                 shell::appbar::request_reposition()
             }
-            RunEvent::Exit => shell::appbar::APPBAR.unregister(),
+            // Closing the dock quits through the one exit path, never leaving the app running
+            // with the taskbar hidden and no dock.
+            RunEvent::WindowEvent { label, event: WindowEvent::CloseRequested { api, .. }, .. }
+                if label == "dock" =>
+            {
+                api.prevent_close();
+                shell::taskbar::quit_and_restore(app);
+            }
+            RunEvent::ExitRequested { .. } => shell::taskbar::quit_and_restore(app),
+            RunEvent::Exit => {
+                shell::appbar::APPBAR.unregister();
+                drop(LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner).take());
+            }
             _ => {}
         });
 }

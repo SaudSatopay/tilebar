@@ -10,8 +10,14 @@ export function setDockContentWidth(width: number): Promise<void> {
   return invoke<void>('set_dock_content_width', { width });
 }
 
+/** Restores the Windows taskbar exactly as it was, then quits the app. */
+export function quitAndRestore(): Promise<void> {
+  return invoke<void>('quit_and_restore');
+}
+
 /** Typed command wrappers; later tasks add entries here. */
 export const cmd = {
   snapshot,
   setDockContentWidth,
+  quitAndRestore,
 };
