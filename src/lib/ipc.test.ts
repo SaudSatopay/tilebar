@@ -23,3 +23,21 @@ test('quitAndRestore invokes quit_and_restore with no args', async () => {
   await cmd.quitAndRestore();
   expect(calls).toEqual([['quit_and_restore', {}]]);
 });
+
+test('the apps commands send their arguments as named', async () => {
+  const calls: Array<[string, unknown]> = [];
+  mockIPC((name, args) => {
+    calls.push([name, args]);
+    return null;
+  });
+  await cmd.appClick('code');
+  await cmd.appAction('code', 'unpin');
+  await cmd.startMenu();
+  await cmd.appMenuClosed();
+  expect(calls).toEqual([
+    ['app_click', { key: 'code' }],
+    ['app_action', { key: 'code', action: 'unpin' }],
+    ['start_menu', {}],
+    ['app_menu_closed', {}],
+  ]);
+});

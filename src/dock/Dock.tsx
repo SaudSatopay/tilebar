@@ -1,9 +1,19 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { cmd } from '../lib/ipc';
 import { useWidgetState } from '../lib/useWidgetState';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import type { WidgetDef } from '../widgets/types';
 import styles from './Dock.module.css';
+
+/** `DOCK_SIDE_MARGIN_DIP` in `src-tauri/src/shell/geometry.rs`: Rust never makes the dock window
+ * wider than the monitor minus this on each side. */
+const DOCK_SIDE_MARGIN = 16;
+
+/** The widest the dock may get, in CSS px; undefined when the screen size is unknown. */
+function dockMaxWidth(): number | undefined {
+  const w = window.screen?.width ?? 0;
+  return w > 2 * DOCK_SIDE_MARGIN ? w - 2 * DOCK_SIDE_MARGIN : undefined;
+}
 
 interface DockProps {
   /** Ordered widget ids; unknown ids are skipped. */
@@ -14,6 +24,19 @@ interface DockProps {
 
 export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
   const ref = useRef<HTMLDivElement>(null);
+  const [maxWidth, setMaxWidth] = useState(dockMaxWidth);
+
+  // DPI changes resize the window; Chromium also fires `change` on the screen itself.
+  useEffect(() => {
+    const update = () => setMaxWidth(dockMaxWidth());
+    const screen = window.screen as Screen & Partial<EventTarget>;
+    window.addEventListener('resize', update);
+    screen.addEventListener?.('change', update);
+    return () => {
+      window.removeEventListener('resize', update);
+      screen.removeEventListener?.('change', update);
+    };
+  }, []);
 
   // Rust sizes and centers the dock window to the content's border-box width.
   useLayoutEffect(() => {
@@ -34,7 +57,11 @@ export function Dock({ layout = DEFAULT_LAYOUT, mockData }: DockProps) {
   const defs = layout.map((id) => registry[id]).filter((d): d is WidgetDef => d !== undefined);
 
   return (
-    <div ref={ref} className={styles.dock}>
+    <div
+      ref={ref}
+      className={styles.dock}
+      style={maxWidth ? ({ '--dock-max-width': `${maxWidth}px` } as CSSProperties) : undefined}
+    >
       {defs.map((def) => (
         <TileSlot key={def.id} def={def} mockData={mockData} />
       ))}

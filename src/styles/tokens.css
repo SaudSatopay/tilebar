@@ -37,5 +37,7 @@
   --claude-glyph: rgb(24 44 46);
   --start-fill: #2f2e30;
   --running-dot: #2b8ff7;
+  --app-hover: rgb(255 255 255 / 0.06);
+  --app-active: rgb(255 255 255 / 0.1);
   --watch-blue: #1f7ff2;
 }

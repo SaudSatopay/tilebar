@@ -5,6 +5,7 @@
 //! and emits `widget:apps` on change. Shell-hook messages drive it (registered on the shell
 //! message window by `shell::msgwindow`); there is no polling.
 
+pub mod actions;
 pub mod eligibility;
 pub mod enumerate;
 pub mod grouping;
@@ -90,7 +91,10 @@ pub struct AppsService {
     /// Taskbar-eligible windows in first-seen order.
     windows: Arc<Mutex<Vec<TrackedWindow>>>,
     /// The last foreground window that isn't ours or shell UI (the Start menu); 0 = none.
+    /// Raw: an owned dialog stays itself here; [`foreground_of`] resolves it when read.
     foreground: Arc<AtomicIsize>,
+    /// The items last published.
+    items: Arc<Mutex<Vec<AppItem>>>,
     worker: Mutex<Option<Sender<Event>>>,
     app: Mutex<Option<AppHandle>>,
 }
@@ -100,9 +104,16 @@ impl AppsService {
         Self::default()
     }
 
-    /// The last foreground window that isn't ours or the Start menu.
+    /// The last foreground window that isn't ours or the Start menu, counted as the tracked
+    /// window it belongs to: an owned dialog counts as its owner ([`foreground_of`]).
     pub fn last_foreground(&self) -> Option<isize> {
-        Some(self.foreground.load(Ordering::Acquire)).filter(|&h| h != 0)
+        let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
+        foreground_of(self.foreground.load(Ordering::Acquire), &windows)
+    }
+
+    /// The last published item with this key.
+    pub fn item(&self, key: &str) -> Option<AppItem> {
+        self.items.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|i| i.key == key).cloned()
     }
 
     /// A copy of the tracked windows, in first-seen order.
@@ -153,6 +164,7 @@ impl Service for AppsService {
             app: ctx.app.clone(),
             windows: self.windows.clone(),
             foreground: self.foreground.clone(),
+            items: self.items.clone(),
             icons: HashMap::new(),
             names: HashMap::new(),
             px: 0,
@@ -228,6 +240,7 @@ struct Worker {
     emitter: ChangeEmitter<AppsState>,
     windows: Arc<Mutex<Vec<TrackedWindow>>>,
     foreground: Arc<AtomicIsize>,
+    items: Arc<Mutex<Vec<AppItem>>>,
     /// Icon URL (empty: extraction failed) per source and size.
     icons: HashMap<String, String>,
     /// Display name per unpinned app key.
@@ -318,7 +331,7 @@ impl Worker {
     fn publish(&mut self) {
         let pins = current_pins(&self.app);
         let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let fg = Some(self.foreground.load(Ordering::Acquire)).filter(|&h| h != 0);
+        let fg = foreground_of(self.foreground.load(Ordering::Acquire), &windows);
         let mut items = build_items(&pins, &windows, fg);
         for item in &mut items {
             if item.pinned {
@@ -351,6 +364,7 @@ impl Worker {
             tracing::debug!("widget:apps {} items: {}", items.len(), summary.join("; "));
             self.last_logged = Some(items.clone());
         }
+        items.clone_into(&mut self.items.lock().unwrap_or_else(PoisonError::into_inner));
         self.emitter.emit(AppsState { items });
     }
 
@@ -380,6 +394,16 @@ impl Worker {
         }
         self.names.get(key).filter(|n| !n.is_empty()).cloned()
     }
+}
+
+/// `raw` (the stored last foreground, 0 = none) as the dock counts it: a tracked window stays
+/// itself, anything else (an owned dialog) counts as its root owner.
+fn foreground_of(raw: isize, windows: &[TrackedWindow]) -> Option<isize> {
+    actions::effective_foreground(
+        Some(raw).filter(|&h| h != 0),
+        |h| windows.iter().any(|w| w.hwnd == h),
+        enumerate::root_owner,
+    )
 }
 
 fn current_pins(app: &AppHandle) -> Vec<PinnedApp> {

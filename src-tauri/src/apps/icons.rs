@@ -121,7 +121,8 @@ fn serve(cache: &Path, url_path: &str) -> Response<Cow<'static, [u8]>> {
     })
 }
 
-fn apps_folder(aumid: &str) -> String {
+/// The shell path that opens (or names) a Start-menu app by AUMID.
+pub(crate) fn apps_folder(aumid: &str) -> String {
     format!(r"shell:AppsFolder\{aumid}")
 }
 

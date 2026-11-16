@@ -101,7 +101,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             emit::snapshot,
             shell::set_dock_content_width,
-            shell::quit_and_restore
+            shell::quit_and_restore,
+            shell::start_menu,
+            apps::actions::app_click,
+            apps::actions::app_action,
+            apps::actions::app_menu_closed
         ])
         .setup(move |app| {
             shell::setup(app)?;
