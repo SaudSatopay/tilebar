@@ -1,11 +1,11 @@
 //! Now Playing: the current session of Windows' global media transport controls (spec §5.5),
 //! which every app that reports to the media flyout publishes (Spotify, browsers, players).
 //!
-//! A `media` thread owns the session manager, which it requests until it comes (backing off to
-//! every 10 min, and at once on resume from sleep: it can be slow at logon). WinRT raises `CurrentSessionChanged` and the
-//! current session's `MediaPropertiesChanged` / `PlaybackInfoChanged` on pool threads; the
-//! handlers only queue a message, and the thread coalesces a burst into one re-read and one
-//! (change-only) emit. Cover art is transcoded to PNG once per distinct thumbnail and served from
+//! A `media` thread owns the session manager, which it requests until it comes (it can be slow
+//! at logon): backing off to every 10 min, and at once on resume from sleep. WinRT raises
+//! `CurrentSessionChanged` and the current session's `MediaPropertiesChanged` /
+//! `PlaybackInfoChanged` on pool threads; the handlers only queue a message, and the thread
+//! coalesces a burst into one re-read and one (change-only) emit. Cover art is transcoded to PNG once per distinct thumbnail and served from
 //! `cache\art` through the `dockimg` scheme.
 //!
 //! The service ignores `ServiceCtx::paused`: it does no work between OS events, and

@@ -157,7 +157,8 @@ impl Service for AppsService {
         let forward = tx.clone();
         let windows = self.windows.clone();
         std::thread::Builder::new().name("apps-shell".into()).spawn(move || {
-            let tracked = |h: isize| windows.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|w| w.hwnd == h);
+            let tracked =
+                |h: isize| windows.lock().unwrap_or_else(PoisonError::into_inner).iter().any(|w| w.hwnd == h);
             for msg in shell {
                 if wakes_worker(&msg, tracked) && forward.send(Event::Shell(msg)).is_err() {
                     break;
