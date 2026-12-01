@@ -143,7 +143,8 @@ pub fn run() {
             previews::hide_previews,
             previews::set_preview_slots,
             previews::preview_activate,
-            previews::preview_close
+            previews::preview_close,
+            apps::set_app_icon_rects
         ])
         .setup(move |app| {
             // First, so every window finds the snapshot when it loads.
@@ -162,6 +163,8 @@ pub fn run() {
             let apps = Arc::new(apps::AppsService::new());
             // Managed so the apps commands can reach its windows and last foreground window.
             app.manage(apps.clone());
+            // After the apps service is managed: it maps a minimizing window to its dock icon.
+            shell::minanim::start(app.handle().clone());
             let registry = services::ServiceRegistry(vec![
                 apps,
                 claude.clone(),

@@ -8,6 +8,7 @@ pub mod geometry;
 pub mod idle;
 pub mod keys;
 pub mod locale;
+pub mod minanim;
 pub mod ms_settings;
 pub mod msgwindow;
 pub mod startup_timing;

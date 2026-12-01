@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{self, Config, LaunchTarget, PinnedApp};
 use crate::emit::ChangeEmitter;
+use crate::popover::AnchorRect;
 use crate::services::{Service, ServiceCtx};
 use crate::shell::msgwindow::{self, ShellMsg};
 
@@ -99,6 +100,9 @@ pub struct AppsService {
     items: Arc<Mutex<Vec<AppItem>>>,
     worker: Mutex<Option<Sender<Event>>>,
     app: Mutex<Option<AppHandle>>,
+    /// Where the dock's app icons are, by item key, in dock-window CSS px (`set_app_icon_rects`);
+    /// the key `""` is the visible apps area. For the minimize animation (v2 spec §5.7).
+    icon_rects: Mutex<HashMap<String, AnchorRect>>,
 }
 
 impl AppsService {
@@ -129,6 +133,26 @@ impl AppsService {
         let pins = self.app.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(current_pins).unwrap_or_default();
         let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         group_windows(&pins, &windows, key).iter().map(|w| (w.hwnd, enumerate::is_minimized(w.hwnd))).collect()
+    }
+
+    /// Replaces the icon rects with the apps tile's latest report.
+    pub fn set_icon_rects(&self, rects: Vec<(String, AnchorRect)>) {
+        *self.icon_rects.lock().unwrap_or_else(PoisonError::into_inner) = rects.into_iter().collect();
+    }
+
+    /// A copy of the icon rects, or `None` while another thread holds them: the minimize
+    /// animation decides inside another app's blocking call and never waits.
+    pub fn try_icon_rects(&self) -> Option<HashMap<String, AnchorRect>> {
+        self.icon_rects.try_lock().ok().map(|r| r.clone())
+    }
+
+    /// The key of the item (dock icon) holding window `hwnd`, or `None` if it isn't tracked or a
+    /// lock it needs is busy: like [`Self::try_icon_rects`], it never waits.
+    pub fn try_item_key_of(&self, hwnd: isize) -> Option<String> {
+        let app = self.app.try_lock().ok()?.clone()?;
+        let pins = app.state::<Mutex<Config>>().try_lock().ok()?.pinned.clone();
+        let windows = self.windows.try_lock().ok()?;
+        grouping::item_key_of(&pins, &windows, hwnd)
     }
 
     /// Rebuilds and emits the items, e.g. after `config.pinned` changed. Returns at once.
@@ -186,6 +210,15 @@ impl Service for AppsService {
         if let Some(tx) = self.worker.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = tx.send(Event::Stop);
         }
+    }
+}
+
+/// The apps tile's icon rects (see [`AppsService::set_icon_rects`]): `["", apps area]` then
+/// `[item key, icon rect]`, in dock-window CSS px. Sent at most once per animation frame.
+#[tauri::command]
+pub fn set_app_icon_rects(app: AppHandle, rects: Vec<(String, AnchorRect)>) {
+    if let Some(apps) = app.try_state::<Arc<AppsService>>() {
+        apps.set_icon_rects(rects);
     }
 }
 

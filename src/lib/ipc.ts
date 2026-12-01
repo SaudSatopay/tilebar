@@ -192,6 +192,14 @@ export function previewClose(hwnd: number): Promise<void> {
   return invoke<void>('preview_close', { hwnd });
 }
 
+/**
+ * Where the app icons are, for the minimize animation: `['', visible apps area]` then
+ * `[app key, icon rect]` pairs, in dock-window CSS px. Sent at most once per animation frame.
+ */
+export function setAppIconRects(rects: Array<[string, AnchorRect]>): Promise<void> {
+  return invoke<void>('set_app_icon_rects', { rects });
+}
+
 /** Toggles the Windows Start menu. */
 export function startMenu(): Promise<void> {
   return invoke<void>('start_menu');
@@ -233,4 +241,5 @@ export const cmd = {
   setPreviewSlots,
   previewActivate,
   previewClose,
+  setAppIconRects,
 };
