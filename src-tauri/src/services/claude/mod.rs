@@ -6,6 +6,7 @@ pub mod credentials;
 pub mod oauth;
 pub mod tokens;
 pub mod usage;
+pub mod writeback;
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
