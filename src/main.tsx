@@ -33,7 +33,9 @@ async function main() {
     root = <PickerRoot />;
   } else {
     let mockData: Record<string, unknown> | undefined;
-    // `import.meta.env.DEV` is false in builds, so the fixtures never reach the bundle.
+    // Mock mode is dev-only: `import.meta.env.DEV` is false in builds, so this dynamic import (and
+    // the mock clock below) never runs there. The picker window imports the fixtures statically
+    // for its tile previews, so they are in the bundle anyway.
     if (import.meta.env.DEV && mockRequested()) {
       const [fixtures, ticker, format] = await Promise.all([
         import("./test/fixtures"),

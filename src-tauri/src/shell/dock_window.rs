@@ -10,15 +10,17 @@
 //! Activation: `tauri.conf.json` sets `"focusable": false` on the dock, so tao applies
 //! `WS_EX_NOACTIVATE` from its own flags. Don't set it raw; tao would wipe it.
 
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
-use tauri::WebviewWindow;
+use tauri::{AppHandle, Emitter, WebviewWindow};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_ESCAPE};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, HWND_TOPMOST,
     STYLESTRUCT, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_DESTROY, WM_DPICHANGED, WM_NCDESTROY, WM_STYLECHANGING,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_DESTROY, WM_HOTKEY, WM_DPICHANGED, WM_NCDESTROY, WM_STYLECHANGING,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
@@ -29,6 +31,60 @@ use super::msgwindow::{self, ShellMsg};
 const SUBCLASS_ID: usize = 0x7442; // arbitrary, unique per subclass proc
 
 static DOCK_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// The id of the plain-Esc hotkey registered on the dock while it is dragged to another edge.
+const ESC_HOTKEY_ID: i32 = 0x7443;
+/// Whether the Esc hotkey is registered (only touched on the dock's thread).
+static ESC_REGISTERED: AtomicBool = AtomicBool::new(false);
+/// For `dock:drag-cancel`, emitted from the subclass proc.
+static ESC_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
+/// Frontend event: Esc was pressed during an edge drag.
+const DRAG_CANCEL_EVENT: &str = "dock:drag-cancel";
+
+/// What to do with the Esc hotkey when the frontend asks for `active`.
+#[derive(Debug, PartialEq, Eq)]
+enum HotkeyStep {
+    Register,
+    Unregister,
+    Nothing,
+}
+
+fn hotkey_step(registered: bool, active: bool) -> HotkeyStep {
+    match (registered, active) {
+        (false, true) => HotkeyStep::Register,
+        (true, false) => HotkeyStep::Unregister,
+        _ => HotkeyStep::Nothing,
+    }
+}
+
+/// Registers or releases plain Esc on the dock window while it is dragged: the dock never has
+/// the keyboard focus, so a key event never reaches the page. `WM_HOTKEY` then arrives at the
+/// dock's subclass, which unregisters and emits `dock:drag-cancel`. Registered on the dock's own
+/// thread (hotkeys belong to the thread of their window).
+#[tauri::command]
+pub fn set_drag_escape(app: AppHandle, active: bool) {
+    *ESC_APP.lock().unwrap_or_else(PoisonError::into_inner) = Some(app.clone());
+    if let Err(e) = app.run_on_main_thread(move || apply_escape_hotkey(hwnd(), active)) {
+        tracing::warn!("set_drag_escape: {e}");
+    }
+}
+
+fn apply_escape_hotkey(hwnd: HWND, active: bool) {
+    match hotkey_step(ESC_REGISTERED.load(Ordering::Acquire), active) {
+        HotkeyStep::Register => {
+            // SAFETY: registering a hotkey for our own window, from its thread.
+            match unsafe { RegisterHotKey(Some(hwnd), ESC_HOTKEY_ID, MOD_NOREPEAT, VK_ESCAPE.0 as u32) } {
+                Ok(()) => ESC_REGISTERED.store(true, Ordering::Release),
+                Err(e) => tracing::warn!("dock: RegisterHotKey(Esc) failed: {e}"),
+            }
+        }
+        HotkeyStep::Unregister => {
+            let _ = unsafe { UnregisterHotKey(Some(hwnd), ESC_HOTKEY_ID) };
+            ESC_REGISTERED.store(false, Ordering::Release);
+        }
+        HotkeyStep::Nothing => {}
+    }
+}
 
 /// `ex` with the dock's two forced bits: `WS_EX_TOOLWINDOW` on (keeps it out of Alt-Tab) and
 /// `WS_EX_APPWINDOW` off (tao leaves it set despite `skipTaskbar`).
@@ -131,9 +187,18 @@ unsafe extern "system" fn subclass_proc(
             super::appbar::request_reposition();
             return result;
         }
+        // Esc during an edge drag: one shot. Release the key at once, then tell the page.
+        WM_HOTKEY if wp.0 as i32 == ESC_HOTKEY_ID => {
+            apply_escape_hotkey(hwnd, false);
+            if let Some(app) = ESC_APP.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+                let _ = app.emit(DRAG_CANCEL_EVENT, ());
+            }
+            return LRESULT(0);
+        }
         // Give the band back while the HWND is still valid; RunEvent::Exit comes after this.
         WM_DESTROY => APPBAR.unregister(),
         WM_NCDESTROY => {
+            apply_escape_hotkey(hwnd, false);
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID) };
         }
         _ => {}
@@ -144,6 +209,14 @@ unsafe extern "system" fn subclass_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_hotkey_registers_once_and_releases_once() {
+        assert_eq!(hotkey_step(false, true), HotkeyStep::Register);
+        assert_eq!(hotkey_step(true, true), HotkeyStep::Nothing);
+        assert_eq!(hotkey_step(true, false), HotkeyStep::Unregister);
+        assert_eq!(hotkey_step(false, false), HotkeyStep::Nothing);
+    }
 
     #[test]
     fn dock_exstyle_sets_toolwindow_and_clears_appwindow() {

@@ -8,13 +8,17 @@ import {
   useRef,
   useState,
 } from 'react';
+import { useAppearance } from '../lib/appearance';
 import { cmd } from '../lib/ipc';
+import { moveWidget, removeWidget } from '../lib/layout';
 import { withMenu } from '../lib/menuLock';
 import { useWidgetState } from '../lib/useWidgetState';
 import { StartButton } from '../widgets/apps/Tile';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import type { WidgetDef } from '../widgets/types';
 import styles from './Dock.module.css';
+import { useEdgeDrag } from './useEdgeDrag';
+import { useReorder } from './useReorder';
 
 /** `DOCK_SIDE_MARGIN_DIP` in `src-tauri/src/shell/geometry.rs`: Rust never makes the dock window
  * wider than the monitor minus this on each side. */
@@ -43,10 +47,22 @@ const LAYOUT_EVENT = 'dock:layout';
 
 const known = (id: string) => Object.prototype.hasOwnProperty.call(registry, id);
 
-/** Whether the dock has tile slots and every one of them rendered nothing (a hidden battery). */
+/** Edit mode (`dock:edit`): the widget picker is open, so tiles can be removed and reordered. */
+const EDIT_EVENT = 'dock:edit';
+
+/** The widget that can be neither removed nor dragged: Start, the running apps, the minimize target. */
+const FIXED_ID = 'apps';
+
+/** Edit mode's own elements in a slot (the − badge, the empty-tile chip), which aren't the tile. */
+const isEditChrome = (c: Element) => c.hasAttribute('data-edit-badge') || c.hasAttribute('data-edit-chip');
+
+/**
+ * Whether the dock has tile slots and every one of them rendered nothing (a hidden battery). Edit
+ * mode's remove badges are not tile content.
+ */
 function noTileRendered(dock: Element): boolean {
   const slots = [...dock.children].filter((c) => c.hasAttribute('data-widget'));
-  return slots.length > 0 && slots.every((slot) => slot.childElementCount === 0);
+  return slots.length > 0 && slots.every((slot) => [...slot.children].every(isEditChrome));
 }
 
 /**
@@ -93,6 +109,8 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
   const ref = useRef<HTMLDivElement>(null);
   const [maxWidth, setMaxWidth] = useState(dockMaxWidth);
   const layout = useLayout(fixed ?? (mockData ? DEFAULT_LAYOUT : undefined));
+  // Mock mode makes no IPC at all (an empty event subscribes to nothing).
+  const editing = useWidgetState<{ on: boolean }>(mockData ? '' : EDIT_EVENT)?.on === true;
   // Every tile rendered nothing: show a Start button rather than an empty glass strip, so the
   // dock keeps Start and a target for its right-click menu (Restore taskbar & quit).
   const [bare, setBare] = useState(false);
@@ -139,18 +157,76 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
 
   const defs = (layout ?? []).filter(known).map((id) => registry[id]);
 
+  const saveLayout = (ids: string[]) =>
+    cmd.setLayout(ids).catch((err) => console.warn('set_layout failed', err));
+  // The dragged slot's index is among the rendered tiles; `layout` may also hold ids this build
+  // doesn't render, which keep their places.
+  const reorder = useReorder({
+    enabled: editing,
+    rootRef: ref,
+    canDrag: (id) => id !== FIXED_ID,
+    onMove: (from, to) => {
+      const full = layout ?? [];
+      const next = moveWidget(full, full.indexOf(defs[from]?.id), full.indexOf(defs[to]?.id));
+      if (next.some((id, i) => id !== full[i])) void saveLayout(next);
+    },
+  });
+
+  // Edit mode: a press on a tile reorders it. Otherwise a press on the background drags the dock
+  // to the other edge.
+  const edge = useAppearance()?.edge ?? 'bottom';
+  const edgeDrag = useEdgeDrag({ enabled: !editing, rootRef: ref, edge });
+
   return (
     <div
       ref={ref}
       className={styles.dock}
       data-dock-root=""
+      data-edit={editing ? '' : undefined}
       style={maxWidth ? ({ '--dock-max-width': `${maxWidth}px` } as CSSProperties) : undefined}
-      onPointerDown={closePopoverUnlessOnPopoverTile}
-      onContextMenu={onContextMenu}
+      onPointerDown={(e) => {
+        closePopoverUnlessOnPopoverTile(e);
+        reorder.handlers.onPointerDown(e);
+        edgeDrag.handlers.onPointerDown(e);
+      }}
+      onPointerMove={(e) => {
+        reorder.handlers.onPointerMove(e);
+        edgeDrag.handlers.onPointerMove(e);
+      }}
+      onPointerUp={(e) => {
+        reorder.handlers.onPointerUp(e);
+        edgeDrag.handlers.onPointerUp(e);
+      }}
+      onPointerCancel={() => {
+        reorder.handlers.onPointerCancel();
+        edgeDrag.handlers.onPointerCancel();
+      }}
+      onLostPointerCapture={() => {
+        reorder.handlers.onLostPointerCapture();
+        edgeDrag.handlers.onLostPointerCapture();
+      }}
+      onContextMenu={(e) => {
+        // The right press that cancelled an edge drag must not also pop the dock menu.
+        reorder.handlers.onPointerCancel(); // a context menu mid-drag cancels a reorder too
+        if (!edgeDrag.swallowContextMenu(e)) onContextMenu(e);
+      }}
     >
       {defs.map((def) => (
-        <TileSlot key={def.id} def={def} mockData={mockData} />
+        <TileSlot
+          key={def.id}
+          def={def}
+          mockData={mockData}
+          editing={editing}
+          onRemove={def.id === FIXED_ID ? undefined : () => void saveLayout(removeWidget(layout ?? [], def.id))}
+        />
       ))}
+      {reorder.drag && (
+        <div
+          className={styles.dropMarker}
+          data-drop-marker=""
+          style={{ transform: `translateX(${reorder.drag.marker}px)` }}
+        />
+      )}
       {bare && (
         <div className={styles.fallback} data-dock-fallback="">
           <StartButton />
@@ -176,19 +252,69 @@ function openPopover(def: WidgetDef, slot: HTMLElement) {
   cmd.showPopover(def.id, anchor).catch((err) => console.warn('show_popover failed', err));
 }
 
+/** Edit mode: a click on a tile goes no further; the − badge is not the tile. */
+function stopTileClick(e: MouseEvent) {
+  if (!(e.target as Element).closest('[data-edit-badge]')) e.stopPropagation();
+}
+
 /**
  * One tile. `display: contents`, so a tile that renders nothing leaves no gap. A widget with a
- * Popover opens it on click.
+ * Popover opens it on click. In edit mode the slot gets a box for the − badge and the drag, and
+ * the tile and its popover go dead: clicks are stopped before they reach the tile.
  */
-function TileSlot({ def, mockData }: { def: WidgetDef; mockData?: Record<string, unknown> }) {
+function TileSlot({
+  def,
+  mockData,
+  editing,
+  onRemove,
+}: {
+  def: WidgetDef;
+  mockData?: Record<string, unknown>;
+  editing: boolean;
+  onRemove?: () => void;
+}) {
   const popover = def.Popover !== undefined;
+  const ref = useRef<HTMLDivElement>(null);
+  // In edit mode, a tile that renders nothing (a battery on a desktop PC) gets a chip with its
+  // name, so there is still a box to carry its − badge.
+  const [empty, setEmpty] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!editing || !el) {
+      setEmpty(false);
+      return;
+    }
+    const check = () => setEmpty([...el.children].every(isEditChrome));
+    check();
+    const observer = new MutationObserver(check);
+    observer.observe(el, { childList: true });
+    return () => observer.disconnect();
+  }, [editing]);
   return (
     <div
+      ref={ref}
       className={styles.slot}
       data-widget={def.id}
-      data-popover={popover ? '' : undefined}
-      onClick={popover ? (e) => openPopover(def, e.currentTarget) : undefined}
+      data-popover={popover && !editing ? '' : undefined}
+      onClickCapture={editing ? stopTileClick : undefined}
+      onClick={popover && !editing ? (e) => openPopover(def, e.currentTarget) : undefined}
     >
+      {editing && onRemove && (
+        <button
+          type="button"
+          className={styles.badge}
+          data-edit-badge=""
+          aria-label={`Remove ${def.name}`}
+          onClick={onRemove}
+        >
+          {'−'}
+        </button>
+      )}
+      {editing && empty && (
+        <span className={styles.chip} data-edit-chip="">
+          {def.name}
+        </span>
+      )}
       {mockData ? (
         <def.Tile data={mockData[def.id]} />
       ) : def.event ? (
