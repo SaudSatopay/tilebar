@@ -15,6 +15,7 @@ import { StartButton } from '../widgets/apps/Tile';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import type { WidgetDef } from '../widgets/types';
 import styles from './Dock.module.css';
+import { useGlassTiles } from './useGlassTiles';
 
 /** `DOCK_SIDE_MARGIN_DIP` in `src-tauri/src/shell/geometry.rs`: Rust never makes the dock window
  * wider than the monitor minus this on each side. */
@@ -96,6 +97,7 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
   // Every tile rendered nothing: show a Start button rather than an empty glass strip, so the
   // dock keeps Start and a target for its right-click menu (Restore taskbar & quit).
   const [bare, setBare] = useState(false);
+  useGlassTiles(ref, layout, fixed === undefined);
 
   // Tiles that render nothing from the start don't resize the dock, so check once laid out too.
   useLayoutEffect(() => {

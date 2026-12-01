@@ -18,6 +18,14 @@ export function setDockContentWidth(width: number): Promise<void> {
   return invoke<void>('set_dock_content_width', { width });
 }
 
+/**
+ * The dock's tile rects in dock-window CSS px; the glass blurs softer under them. Rust keeps the
+ * last ones and converts them for the dock's DPI.
+ */
+export function setGlassTiles(rects: AnchorRect[]): Promise<void> {
+  return invoke<void>('set_glass_tiles', { rects });
+}
+
 /** Restores the Windows taskbar exactly as it was, then quits the app. */
 export function quitAndRestore(): Promise<void> {
   return invoke<void>('quit_and_restore');
@@ -177,6 +185,7 @@ export const cmd = {
   openWidgetPicker,
   setEdge,
   setDockDragOffset,
+  setGlassTiles,
   showDockMenu,
   openSettings,
   setVolume,

@@ -371,6 +371,10 @@ pub async fn update_settings(app: AppHandle, patch: SettingsPatch) -> Result<Set
         if result.as_ref().map_or(true, |a| a.appearance_changed) {
             appearance::publish(&app);
         }
+        // The glass can't run while the dock must show in screenshots; it reads the config.
+        if patch.glass_in_screenshots.is_some() {
+            crate::shell::glass::config_changed(&app);
+        }
         result.map(|_| view).map_err(|e| format!("{e:#}"))
     })
     .await

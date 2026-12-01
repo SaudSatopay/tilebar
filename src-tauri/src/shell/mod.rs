@@ -5,6 +5,7 @@ pub mod appbar;
 pub mod dock_window;
 pub mod fullscreen;
 pub mod geometry;
+pub mod glass;
 pub mod idle;
 pub mod keys;
 pub mod locale;
@@ -69,6 +70,8 @@ pub fn setup(app: &App) -> anyhow::Result<()> {
         app.state::<crate::emit::SnapshotStore>().inner().clone(),
         app.state::<crate::services::Paused>().inner().clone(),
     )?;
+    // After the dock is shown: the v1 CSS tint covers the ~0.5 s until the first glass frame.
+    glass::setup(app.handle());
     Ok(())
 }
 

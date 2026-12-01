@@ -1,0 +1,8 @@
+/* Styles (v2 spec §5.6): token sets that override tokens.css, switched by data-style on each
+   window's <html> (src/lib/appearance.ts). Glass is the default and lives in tokens.css. */
+
+/* The refracting glass draws behind the dock (dock:glass active): the dock drops its CSS tint.
+   Any failure clears data-glass and the v1 tint is back (v2 spec §5.1 step 6). */
+:root[data-glass="on"] {
+  --dock-bg: transparent;
+}

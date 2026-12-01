@@ -4,7 +4,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { createElement } from 'react';
 import { afterEach, expect, test } from 'vitest';
 import type { Appearance } from './bindings/Appearance';
-import { AppearanceRoot, applyAppearanceToRoot, useAppearance } from './appearance';
+import { AppearanceRoot, applyAppearanceToRoot, useAppearance, useGlassActive } from './appearance';
 
 const top: Appearance = {
   edge: 'top',
@@ -56,4 +56,30 @@ test('AppearanceRoot follows dock:appearance: the snapshot, then each change, on
   await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('top 12h'));
   expect(document.documentElement.dataset.edge).toBe('top');
   expect(document.documentElement.dataset.style).toBe('solid_white');
+});
+
+function GlassProbe() {
+  const active = useGlassActive();
+  return createElement('output', null, active ? 'glass' : 'tint');
+}
+
+test('useGlassActive follows dock:glass and marks <html> data-glass="on" only while active', async () => {
+  mockIPC(
+    (cmd, args) => (cmd === 'snapshot' && (args as { event: string }).event === 'dock:glass' ? { active: true } : null),
+    { shouldMockEvents: true },
+  );
+  const { unmount } = render(createElement(GlassProbe));
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('glass'));
+  expect(document.documentElement.dataset.glass).toBe('on');
+
+  // Any fallback (a failure, a Solid style, screenshots on) brings the CSS tint back.
+  await act(() => emit('dock:glass', { active: false }));
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('tint'));
+  expect(document.documentElement.dataset.glass).toBeUndefined();
+
+  await act(() => emit('dock:glass', { active: true }));
+  await waitFor(() => expect(document.documentElement.dataset.glass).toBe('on'));
+  // Leaving (the dock unmounting) never leaves the tint switched off.
+  unmount();
+  expect(document.documentElement.dataset.glass).toBeUndefined();
 });

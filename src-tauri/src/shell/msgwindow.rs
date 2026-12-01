@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::core::{w, GUID, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::Power::{RegisterPowerSettingNotification, POWERBROADCAST_SETTING};
 use windows::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW, EVENT_OBJECT_LOCATIONCHANGE,
     EVENT_SYSTEM_FOREGROUND, MSG, OBJID_WINDOW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
     WM_APP, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_EX_TOOLWINDOW, WS_POPUP, DEVICE_NOTIFY_WINDOW_HANDLE, PBT_POWERSETTINGCHANGE,
 };
 
 use crate::config::APP_NAME;
@@ -38,6 +39,9 @@ pub enum ShellMsg {
     ShellHook(u32, isize),
     /// `WM_POWERBROADCAST` event (`PBT_*`).
     Power(u32),
+    /// The console display turned off ([`DISPLAY_OFF`]), on (1) or dimmed (2)
+    /// (`GUID_CONSOLE_DISPLAY_STATE`).
+    DisplayState(u32),
     /// `WM_WTSSESSION_CHANGE` event (`WTS_*`).
     Session(u32),
     /// `WM_ENDSESSION` with the session really ending (logoff / shutdown).
@@ -47,6 +51,11 @@ pub enum ShellMsg {
     /// `EVENT_OBJECT_LOCATIONCHANGE` of the current foreground window itself.
     LocationChange(isize),
 }
+
+/// [`ShellMsg::DisplayState`] when the display is off.
+pub const DISPLAY_OFF: u32 = 0;
+/// `GUID_CONSOLE_DISPLAY_STATE` (Win32_System_SystemServices, not enabled here).
+const GUID_CONSOLE_DISPLAY_STATE: GUID = GUID::from_u128(0x6fe69556_704a_47a0_8f24_c28d936fda47);
 
 /// Private: run one coalesced AppBar reposition (see `appbar::request_reposition`).
 pub(super) const WM_REPOSITION: u32 = WM_APP + 2;
@@ -170,6 +179,12 @@ fn thread_main(ready: Sender<Result<isize, String>>) {
         if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
             tracing::warn!("WTSRegisterSessionNotification failed: {e}");
         }
+        // Display off / on / dimmed, as `ShellMsg::DisplayState` (the glass pauses its capture).
+        if let Err(e) =
+            RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE)
+        {
+            tracing::warn!("RegisterPowerSettingNotification(display state) failed: {e}");
+        }
         // Window created / destroyed / activated / redraw / flash, as `ShellMsg::ShellHook`.
         if !RegisterShellHookWindow(hwnd).as_bool() {
             tracing::warn!("RegisterShellHookWindow failed: {}", windows::core::Error::from_thread());
@@ -243,6 +258,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE => broadcast(ShellMsg::DisplayChanged),
+        WM_POWERBROADCAST if wp.0 as u32 == PBT_POWERSETTINGCHANGE => {
+            if let Some(state) = display_state(lp) {
+                broadcast(ShellMsg::DisplayState(state));
+            }
+        }
         WM_POWERBROADCAST => broadcast(ShellMsg::Power(wp.0 as u32)),
         WM_WTSSESSION_CHANGE => broadcast(ShellMsg::Session(wp.0 as u32)),
         WM_ENDSESSION => end_session(wp.0 != 0, END_SESSION_HANDLER.get().copied(), || {
@@ -253,6 +273,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => {}
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// The display state a `PBT_POWERSETTINGCHANGE` carries, if it is `GUID_CONSOLE_DISPLAY_STATE`.
+fn display_state(lp: LPARAM) -> Option<u32> {
+    // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a POWERBROADCAST_SETTING the system
+    // owns for the duration of the message; its Data holds DataLength bytes (a DWORD here).
+    let setting = unsafe { (lp.0 as *const POWERBROADCAST_SETTING).as_ref() }?;
+    if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE || setting.DataLength < 4 {
+        return None;
+    }
+    let data = std::ptr::addr_of!(setting.Data) as *const u32;
+    // SAFETY: DataLength >= 4, checked above; the data may be unaligned.
+    Some(unsafe { data.read_unaligned() })
 }
 
 unsafe extern "system" fn win_event(
