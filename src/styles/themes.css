@@ -6,3 +6,68 @@
 :root[data-glass="on"] {
   --dock-bg: transparent;
 }
+
+/* Solid black (v2 spec §5.6): opaque near-black dock and tiles, white text. No glass runs. */
+:root[data-style="solid_black"] {
+  --dock-bg: #0b0b0c;
+  --dock-rim: rgb(255 255 255 / 0.08);
+  --tile-fill: #18181a;
+  --tile-border: rgb(255 255 255 / 0.06);
+  --popover-bg: #111113;
+  --popover-text-3: rgb(255 255 255 / 0.58);
+
+  --settings-scheme: dark;
+  --settings-bg: #18181a;
+  --settings-text: #f2f2f3;
+  --settings-text-2: #c4c4c8;
+  --settings-legend: #a9a9ae;
+  --settings-border: #4a4a50;
+  --settings-list-border: #3a3a40;
+  --settings-field: #0b0b0c;
+  --settings-hover: #24324a;
+  --settings-error-bg: #3b1416;
+  --settings-error-text: #ff9a9f;
+}
+
+/* Solid white: opaque near-white dock, white tiles with a faint border, dark text. Accents stay
+   unless they fail contrast: the weekday red is text and darkens (5.4:1 on white); the blue
+   accent is only glyphs and rings (3.6:1, enough for non-text). */
+:root[data-style="solid_white"] {
+  --dock-bg: #f4f4f5;
+  --dock-rim: rgb(0 0 0 / 0.08);
+  --tile-fill: #ffffff;
+  --tile-border: rgb(0 0 0 / 0.08);
+  --chip-fill: rgb(0 0 0 / 0.06);
+  --popover-bg: #ffffff;
+  --popover-text-3: rgb(0 0 0 / 0.55);
+
+  --text-1: #18181b;
+  --text-2: rgb(0 0 0 / 0.6);
+  --text-3: rgb(0 0 0 / 0.48);
+
+  --weekday-red: #d70015;
+  --app-hover: rgb(0 0 0 / 0.05);
+  --app-active: rgb(0 0 0 / 0.08);
+
+  --hairline: rgb(0 0 0 / 0.08);
+  --divider: rgb(0 0 0 / 0.08);
+  --meter-track: rgb(0 0 0 / 0.1);
+  --chip-hover: rgb(0 0 0 / 0.1);
+  --icon-chip: rgb(0 0 0 / 0.06);
+  --icon-chip-glyph: rgb(0 0 0 / 0.55);
+  --slider-track: rgb(0 0 0 / 0.1);
+  --slider-muted: rgb(0 0 0 / 0.25);
+  --slider-knob-shadow: rgb(0 0 0 / 0.3);
+  --dot-on: #18181b;
+  --toggle-text: rgb(0 0 0 / 0.8);
+  --toggle-divider: rgb(0 0 0 / 0.15);
+  --accent-soft: rgb(10 132 255 / 0.12);
+  --link-underline: rgb(0 0 0 / 0.3);
+  --bars-baseline: rgb(0 0 0 / 0.15);
+  --weather-cloud: #c3c9d2;
+  --art-ring: rgb(0 0 0 / 0.12);
+  --art-edge: rgb(0 0 0 / 0.1);
+  --disc-ring: rgb(0 0 0 / 0.2);
+  --play-fill: #18181b;
+  --play-glyph: #ffffff;
+}

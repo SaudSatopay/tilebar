@@ -27,7 +27,7 @@
 .divider {
   flex: none;
   width: 1px;
-  background: rgb(255 255 255 / 0.06);
+  background: var(--divider);
 }
 
 .right {
@@ -83,11 +83,11 @@
   font: inherit;
   color: var(--text-2);
   text-decoration: underline;
-  text-decoration-color: rgb(255 255 255 / 0.25);
+  text-decoration-color: var(--link-underline);
   text-underline-offset: 2px;
   cursor: pointer;
 }
 
 .setCity:hover {
-  color: var(--text-1, #fff);
+  color: var(--text-1);
 }

@@ -13,11 +13,11 @@
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: rgb(255 255 255 / 0.16);
+  background: var(--meter-track);
 }
 
 .dot[data-dot="on"] {
-  background: #fff;
+  background: var(--dot-on);
 }
 
 .foot {

@@ -17,7 +17,7 @@ type IconProps = { className?: string };
 const CloudSunFilled: FC<IconProps> = ({ className }) => (
   <svg className={className} viewBox="0 0 16 16" aria-hidden="true">
     <circle cx="10.6" cy="5.4" r="3.5" fill="#ffc83a" />
-    <path d="M4.3 14.2h6.1a2.75 2.75 0 0 0 .2-5.5 3.5 3.5 0 0 0-6.7 1.2 2.15 2.15 0 0 0 .4 4.3z" fill="#f4f6f8" />
+    <path d="M4.3 14.2h6.1a2.75 2.75 0 0 0 .2-5.5 3.5 3.5 0 0 0-6.7 1.2 2.15 2.15 0 0 0 .4 4.3z" fill="var(--weather-cloud)" />
   </svg>
 );
 

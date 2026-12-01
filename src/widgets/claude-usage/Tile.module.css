@@ -39,7 +39,7 @@
   position: relative;
   height: 3px;
   border-radius: 1.5px;
-  background: rgb(255 255 255 / 0.16);
+  background: var(--meter-track);
   overflow: hidden;
 }
 
@@ -86,5 +86,5 @@
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #ffb340;
+  background: var(--warn);
 }
