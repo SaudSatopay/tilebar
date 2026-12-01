@@ -136,7 +136,8 @@ pub fn run() {
             shell::start_menu,
             apps::actions::app_click,
             apps::actions::app_action,
-            apps::actions::app_menu_closed
+            apps::actions::app_menu_closed,
+            shell::tray::tray_click
         ])
         .setup(move |app| {
             // First, so every window finds the snapshot when it loads.

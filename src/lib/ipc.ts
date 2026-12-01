@@ -153,6 +153,14 @@ export function appMenuClosed(): Promise<void> {
   return invoke<void>('app_menu_closed');
 }
 
+/**
+ * The tray button: opens Windows' own hidden-icons panel next to `anchor` (the tile's rect in
+ * dock-window CSS px), or closes it when it is open.
+ */
+export function trayClick(anchor: AnchorRect): Promise<void> {
+  return invoke<void>('tray_click', { anchor });
+}
+
 /** Toggles the Windows Start menu. */
 export function startMenu(): Promise<void> {
   return invoke<void>('start_menu');
@@ -188,4 +196,5 @@ export const cmd = {
   appAction,
   appMenuClosed,
   startMenu,
+  trayClick,
 };

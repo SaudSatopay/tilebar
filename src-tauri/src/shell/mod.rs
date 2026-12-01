@@ -12,6 +12,7 @@ pub mod ms_settings;
 pub mod msgwindow;
 pub mod startup_timing;
 pub mod taskbar;
+pub mod tray;
 pub mod watchdog;
 
 use std::sync::{Mutex, PoisonError};
