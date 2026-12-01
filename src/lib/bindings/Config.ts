@@ -8,7 +8,11 @@ import type { SavedTaskbar } from "./SavedTaskbar";
 import type { TaskbarMode } from "./TaskbarMode";
 import type { WeatherSettings } from "./WeatherSettings";
 
-export type Config = { version: number, layout: Array<string>, pinned: Array<PinnedApp>, 
+export type Config = { 
+/**
+ * A file without it predates v2 (every v1 save wrote `1`), so it reads as 1 and migrates.
+ */
+version: number, layout: Array<string>, pinned: Array<PinnedApp>, 
 /**
  * Whether `pinned` was ever seeded from Windows' taskbar pins (first run only), so an
  * emptied list stays empty.

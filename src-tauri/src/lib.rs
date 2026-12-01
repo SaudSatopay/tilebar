@@ -168,6 +168,7 @@ pub fn run() {
             let layout = cfg.effective_layout();
             services::apply_layout(&[], &layout, &registry, &ctx);
             settings::publish_layout(app.handle(), layout);
+            settings::publish_edit_mode_off(app.handle());
             // `set_layout` starts and stops services from here on.
             app.manage(registry);
             app.manage(ctx);

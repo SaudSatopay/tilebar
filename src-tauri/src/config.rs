@@ -159,6 +159,8 @@ pub enum ConfigRead {
 #[serde(default)]
 #[ts(export)]
 pub struct Config {
+    /// A file without it predates v2 (every v1 save wrote `1`), so it reads as 1 and migrates.
+    #[serde(default = "version_1")]
     pub version: u32,
     pub layout: Vec<String>,
     pub pinned: Vec<PinnedApp>,
@@ -186,6 +188,10 @@ pub struct Config {
     pub claude_auto_renew: bool,
     /// Leaves the dock in screenshots and recordings; the glass then falls back to the CSS tint.
     pub glass_in_screenshots: bool,
+}
+
+fn version_1() -> u32 {
+    1
 }
 
 impl Default for Config {
@@ -219,15 +225,21 @@ impl Config {
         ALL_WIDGETS.iter().map(|s| s.to_string()).collect()
     }
 
-    /// The known widget ids of `ids` ([`ALL_WIDGETS`]), in order, each once. Refused if that
-    /// leaves nothing, or no `apps`.
-    pub fn validate_layout(ids: &[String]) -> Result<Vec<String>, LayoutError> {
+    /// The known widget ids of `ids` ([`ALL_WIDGETS`]), in order, each once.
+    fn known_ids(ids: &[String]) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for id in ids {
             if ALL_WIDGETS.contains(&id.as_str()) && !out.contains(id) {
                 out.push(id.clone());
             }
         }
+        out
+    }
+
+    /// The known widget ids of `ids` ([`ALL_WIDGETS`]), in order, each once. Refused if that
+    /// leaves nothing, or no `apps`.
+    pub fn validate_layout(ids: &[String]) -> Result<Vec<String>, LayoutError> {
+        let out = Config::known_ids(ids);
         if out.is_empty() {
             Err(LayoutError::Empty)
         } else if !out.iter().any(|id| id == APPS_WIDGET) {
@@ -238,13 +250,21 @@ impl Config {
     }
 
     /// The layout the dock renders and services start from: `layout` as
-    /// [`validate_layout`](Self::validate_layout) keeps it, or the default layout when it is
-    /// refused (a hand-edited config with no known widget, or without `apps`).
+    /// [`validate_layout`](Self::validate_layout) keeps it. A hand-edited layout without `apps`
+    /// gets it back ([`with_apps`]) and keeps everything else, removals included; only a layout
+    /// with no known widget at all falls back to the default layout.
     pub fn effective_layout(&self) -> Vec<String> {
-        Config::validate_layout(&self.layout).unwrap_or_else(|e| {
-            tracing::warn!("config.layout {:?}: {e}; using the default layout", self.layout);
-            Config::default_layout()
-        })
+        match Config::validate_layout(&self.layout) {
+            Ok(ids) => ids,
+            Err(LayoutError::MissingApps) => {
+                tracing::warn!("config.layout {:?} has no apps widget; adding it", self.layout);
+                with_apps(Config::known_ids(&self.layout))
+            }
+            Err(LayoutError::Empty) => {
+                tracing::warn!("config.layout {:?} names no known widget; using the default layout", self.layout);
+                Config::default_layout()
+            }
+        }
     }
 
     /// Brings a config from an older version up to [`CONFIG_VERSION`]. Returns whether it
@@ -254,8 +274,10 @@ impl Config {
             return false;
         }
         // 1 → 2: the tray is a widget the user never saw, so it joins the layout once. Other
-        // removed widgets stay removed.
-        if !self.layout.iter().any(|id| id == "tray") {
+        // removed widgets stay removed. A layout naming no known widget showed the default
+        // layout, which now has the tray: it stays as it is.
+        let names_a_widget = !Config::known_ids(&self.layout).is_empty();
+        if names_a_widget && !self.layout.iter().any(|id| id == "tray") {
             self.layout.push("tray".into());
         }
         self.version = CONFIG_VERSION;
@@ -337,6 +359,16 @@ impl Config {
         std::fs::rename(&tmp, dir.join("config.json"))?;
         Ok(())
     }
+}
+
+/// `ids` (known, without `apps`) with `apps` at its default-layout position: just after the last
+/// id that comes before it in [`ALL_WIDGETS`], else first.
+fn with_apps(mut ids: Vec<String>) -> Vec<String> {
+    let rank = |id: &str| ALL_WIDGETS.iter().position(|w| *w == id);
+    let apps = rank(APPS_WIDGET);
+    let at = ids.iter().rposition(|id| rank(id) < apps).map_or(0, |i| i + 1);
+    ids.insert(at, APPS_WIDGET.to_string());
+    ids
 }
 
 /// `%APPDATA%\Tilebar`
@@ -589,12 +621,45 @@ mod tests {
         assert_eq!(Config::validate_layout(&ids(&["no-such-widget", "toString"])), Err(LayoutError::Empty));
     }
     #[test]
-    fn effective_layout_without_apps_falls_back_to_the_default() {
-        // A hand-edited config: the dock keeps Start and the running apps, and the picker can add
-        // to it (every edit it saves must contain `apps`).
-        assert_eq!(with_layout(&["battery", "clock-weather"]).effective_layout(), Config::default_layout());
-        // A v1 layout naming no known widget gains only the tray in the migration.
-        assert_eq!(with_layout(&["no-such-widget", "tray"]).effective_layout(), Config::default_layout());
+    fn layout_missing_apps_gets_apps_inserted_keeping_removals() {
+        // A hand-edited config: the dock keeps Start and the running apps (and the picker can save
+        // edits, which must contain `apps`), and the widgets the user removed stay removed.
+        // `apps` goes just after the last present id that precedes it in the default layout...
+        assert_eq!(with_layout(&["battery", "clock-weather"]).effective_layout(), vec!["battery", "apps", "clock-weather"]);
+        assert_eq!(
+            with_layout(&["clock-weather", "battery", "x", "screen-time", "battery"]).effective_layout(),
+            vec!["clock-weather", "battery", "apps", "screen-time"]
+        );
+        // ...else first.
+        assert_eq!(with_layout(&["clock-weather", "tray"]).effective_layout(), vec!["apps", "clock-weather", "tray"]);
+        // Only a layout with no known id at all gets the whole default.
+        assert_eq!(with_layout(&["no-such-widget"]).effective_layout(), Config::default_layout());
+    }
+    #[test]
+    fn load_config_without_version_migrates() {
+        // Every file v1 saved says "version": 1; one without the key (hand-written) predates v2 too.
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("config.json"), r#"{"layout":["apps","battery"]}"#).unwrap();
+        let c = Config::load(d.path());
+        assert_eq!(c.layout, vec!["apps", "battery", "tray"]);
+        assert_eq!(c.version, 2);
+        let saved = fs::read(d.path().join("config.json")).unwrap();
+        assert_eq!(Config::load(d.path()), c, "migrated once");
+        assert_eq!(fs::read(d.path().join("config.json")).unwrap(), saved);
+        // A file with no fields at all migrates harmlessly: the default layout has the tray.
+        fs::write(d.path().join("config.json"), "{}").unwrap();
+        assert_eq!(Config::load(d.path()), Config::default());
+    }
+    #[test]
+    fn load_v1_config_naming_no_known_widget_keeps_the_default_layout() {
+        // v1 showed the default layout for it; the tray is already in v2's, so none is appended
+        // (which would leave only the tray known, and apps + tray on the dock).
+        let d = tempdir().unwrap();
+        fs::write(d.path().join("config.json"), r#"{"version":1,"layout":["no-such-widget"]}"#).unwrap();
+        let c = Config::load(d.path());
+        assert_eq!(c.layout, vec!["no-such-widget"]);
+        assert_eq!(c.version, 2);
+        assert_eq!(c.effective_layout(), Config::default_layout());
     }
     #[test]
     fn removed_widget_stays_removed() {

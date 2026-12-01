@@ -453,13 +453,22 @@ pub struct DockEdit {
     pub on: bool,
 }
 
-/// Created by the first [`set_edit_mode`].
+/// Created by the first use (startup's [`publish_edit_mode_off`]).
 static EDIT: OnceLock<ChangeEmitter<DockEdit>> = OnceLock::new();
+
+fn edit_emitter(app: &AppHandle) -> &'static ChangeEmitter<DockEdit> {
+    EDIT.get_or_init(|| ChangeEmitter::new(app.clone(), EDIT_EVENT, app.state::<SnapshotStore>().inner().clone()))
+}
+
+/// At startup: edit mode is off, so `dock:edit` has a snapshot from the first frame. Not logged;
+/// the log shows only the picker's on and off.
+pub fn publish_edit_mode_off(app: &AppHandle) {
+    edit_emitter(app).emit(DockEdit { on: false });
+}
 
 /// Emits `dock:edit` (with its snapshot) when edit mode changes.
 fn set_edit_mode(app: &AppHandle, on: bool) {
-    let emitter = EDIT.get_or_init(|| ChangeEmitter::new(app.clone(), EDIT_EVENT, app.state::<SnapshotStore>().inner().clone()));
-    if emitter.emit_changed(DockEdit { on }) {
+    if edit_emitter(app).emit_changed(DockEdit { on }) {
         tracing::info!("dock edit mode {}", if on { "on" } else { "off" });
     }
 }
