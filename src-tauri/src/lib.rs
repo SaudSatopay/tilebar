@@ -1,3 +1,4 @@
+mod appearance;
 mod apps;
 mod config;
 mod dockimg;
@@ -119,9 +120,13 @@ pub fn run() {
             services::weather::search_city,
             settings::get_settings,
             settings::get_layout,
+            settings::set_layout,
             settings::update_settings,
             settings::open_settings_window,
+            settings::open_widget_picker,
             settings::show_dock_menu,
+            shell::set_edge,
+            shell::set_dock_drag_offset,
             shell::ms_settings::open_settings,
             services::audio::set_volume,
             services::audio::toggle_mute,
@@ -134,6 +139,8 @@ pub fn run() {
             apps::actions::app_menu_closed
         ])
         .setup(move |app| {
+            // First, so every window finds the snapshot when it loads.
+            appearance::publish(app.handle());
             shell::setup(app)?;
             popover::setup(app);
             // Release builds only: a dev build must not register its debug exe to start at login.
@@ -147,7 +154,7 @@ pub fn run() {
             let apps = Arc::new(apps::AppsService::new());
             // Managed so the apps commands can reach its windows and last foreground window.
             app.manage(apps.clone());
-            let all: Vec<Arc<dyn services::Service>> = vec![
+            let registry = services::ServiceRegistry(vec![
                 apps,
                 claude.clone(),
                 weather.clone(),
@@ -156,9 +163,14 @@ pub fn run() {
                 Arc::new(services::audio::AudioService),
                 Arc::new(services::radios::RadiosService),
                 Arc::new(services::screentime::ScreenTimeService),
-            ];
-            // The same layout `get_layout` gives the dock, fallback included.
-            services::start_for_layout(&cfg.effective_layout(), &all, &ctx);
+            ]);
+            // The same layout `get_layout` gives the dock, fallback included. Nothing runs yet.
+            let layout = cfg.effective_layout();
+            services::apply_layout(&[], &layout, &registry, &ctx);
+            settings::publish_layout(app.handle(), layout);
+            // `set_layout` starts and stops services from here on.
+            app.manage(registry);
+            app.manage(ctx);
             Ok(())
         })
         .build(tauri::generate_context!())

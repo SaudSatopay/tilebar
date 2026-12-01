@@ -3,7 +3,7 @@ import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { battery, nowPlaying } from '../test/fixtures';
-import { DEFAULT_LAYOUT } from '../widgets/registry';
+import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import { Dock } from './Dock';
 
 // jsdom has no ResizeObserver: report one border-box size as soon as the dock is observed.
@@ -42,6 +42,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** The default layout as the dock renders it: ids with a registered widget. */
+const RENDERED_DEFAULT = DEFAULT_LAYOUT.filter((id) => id in registry);
+
 const order = (root: HTMLElement) =>
   [...root.querySelectorAll('[data-widget]')].map((el) => el.getAttribute('data-widget'));
 
@@ -55,9 +58,11 @@ test('skips an unknown id', () => {
   expect(order(container)).toEqual(['battery', 'apps']);
 });
 
-test('the default layout is the nine v1 widgets, in the spec order', async () => {
+// The tray's id is in the default layout before its widget is registered: the dock skips it
+// (RENDERED_DEFAULT leaves it out until then) instead of failing to render.
+test('the default layout is the nine v1 widgets then the tray', async () => {
   const { container } = render(<Dock />);
-  await waitFor(() => expect(order(container)).toEqual([...DEFAULT_LAYOUT]));
+  await waitFor(() => expect(order(container)).toEqual(RENDERED_DEFAULT));
   expect(DEFAULT_LAYOUT).toEqual([
     'battery',
     'now-playing',
@@ -68,7 +73,47 @@ test('the default layout is the nine v1 widgets, in the spec order', async () =>
     'screen-time',
     'claude-usage',
     'clock-weather',
+    'tray',
   ]);
+});
+
+test('a dock:layout event re-renders the tiles in the new order', async () => {
+  mockIPC(
+    (cmd, args) => {
+      calls.push([cmd, args]);
+      return cmd === 'get_layout' ? ['battery', 'apps', 'clock-weather'] : null;
+    },
+    { shouldMockEvents: true },
+  );
+  const { container } = render(<Dock />);
+  await waitFor(() => expect(order(container)).toEqual(['battery', 'apps', 'clock-weather']));
+  await act(() => emit('dock:layout', ['clock-weather', 'apps', 'no-such-widget', 'audio-output']));
+  await waitFor(() => expect(order(container)).toEqual(['clock-weather', 'apps', 'audio-output']));
+});
+
+test('the layout snapshot from Rust wins over get_layout', async () => {
+  mockIPC(
+    (cmd, args) => {
+      if (cmd === 'get_layout') return ['battery', 'apps'];
+      if (cmd === 'snapshot' && (args as { event: string }).event === 'dock:layout') return ['apps', 'clock-weather'];
+      return null;
+    },
+    { shouldMockEvents: true },
+  );
+  const { container } = render(<Dock />);
+  await waitFor(() => expect(order(container)).toEqual(['apps', 'clock-weather']));
+});
+
+test('a fixed layout or mock mode follows no dock:layout', async () => {
+  render(<Dock layout={['battery']} />);
+  render(<Dock mockData={{ battery }} />);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(calls.filter(([c, a]) => c === 'snapshot' && (a as { event: string }).event === 'dock:layout')).toEqual([]);
+});
+
+test('the dock root is marked data-dock-root', () => {
+  const { container } = render(<Dock layout={['battery']} />);
+  expect(container.firstElementChild).toHaveAttribute('data-dock-root', '');
 });
 
 // Final review S3: the dock renders config.layout, the list Rust starts services from.
@@ -89,7 +134,7 @@ test('falls back to the default layout when get_layout fails', async () => {
     return null;
   });
   const { container } = render(<Dock />);
-  await waitFor(() => expect(order(container)).toEqual([...DEFAULT_LAYOUT]));
+  await waitFor(() => expect(order(container)).toEqual(RENDERED_DEFAULT));
 });
 
 // Task 17a A4: a config.layout with no known widget rendered no tile, so the dock never
@@ -116,14 +161,14 @@ test.each([[[]], [['no-such-widget']]])('config.layout %j falls back to the defa
     return cmd === 'get_layout' ? layout : null;
   });
   const { container } = render(<Dock />);
-  await waitFor(() => expect(order(container)).toEqual([...DEFAULT_LAYOUT]));
+  await waitFor(() => expect(order(container)).toEqual(RENDERED_DEFAULT));
   observers.forEach((fire) => fire()); // the tiles' arrival resizes the dock
   expect(calls.filter(([c]) => c === 'set_dock_content_width')).toEqual([['set_dock_content_width', { width: 812 }]]);
 });
 
 test('mock mode uses the default layout without asking Rust', () => {
   const { container } = render(<Dock mockData={{ battery }} />);
-  expect(order(container)).toEqual([...DEFAULT_LAYOUT]);
+  expect(order(container)).toEqual(RENDERED_DEFAULT);
   expect(calls.some(([c]) => c === 'get_layout')).toBe(false);
 });
 

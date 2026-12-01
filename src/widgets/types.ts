@@ -7,6 +7,8 @@ import type { FC } from 'react';
 export interface WidgetDef<T = unknown> {
   id: string;
   name: string;
+  /** One short, plain sentence for the widget picker's card, e.g. "Battery level and charging state". */
+  description: string;
   group: string;
   /**
    * The Rust event carrying this widget's payload (`widget:<id>`); its snapshot is fetched on

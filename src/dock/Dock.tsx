@@ -4,6 +4,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -27,14 +28,18 @@ function dockMaxWidth(): number | undefined {
 
 interface DockProps {
   /**
-   * Ordered widget ids; unknown ids are skipped. Omitted: the layout from Rust (`get_layout`, the
-   * list it starts services from: `config.layout`'s known ids or the default layout), or the
-   * default layout if that can't be read, names no known widget, or in mock mode.
+   * Ordered widget ids; ids with no registered widget are skipped. Omitted: the layout from Rust
+   * (`dock:layout`, else `get_layout`: the list it starts services from, `config.layout`'s known
+   * ids or the default layout), or the default layout if that can't be read, names no known
+   * widget, or in mock mode.
    */
   layout?: readonly string[];
   /** Dev-only mock payloads keyed by widget id; replaces IPC for every tile. */
   mockData?: Record<string, unknown>;
 }
+
+/** Rust's ordered widget ids (`Vec<String>`), with a snapshot; emitted when the layout changes. */
+const LAYOUT_EVENT = 'dock:layout';
 
 const known = (id: string) => Object.prototype.hasOwnProperty.call(registry, id);
 
@@ -55,10 +60,15 @@ function usableLayout(ids: unknown): readonly string[] {
   return DEFAULT_LAYOUT;
 }
 
-/** `fixed` if given, else `config.layout` from Rust ([`usableLayout`]); the default layout if that fails. `null` until known. */
+/**
+ * `fixed` if given, else the layout from Rust ([`usableLayout`]): `dock:layout` (its snapshot,
+ * then each runtime change), falling back to `get_layout`, then to the default layout if that
+ * fails. `null` until known.
+ */
 function useLayout(fixed: readonly string[] | undefined): readonly string[] | null {
   const [loaded, setLoaded] = useState<readonly string[] | null>(null);
   const skip = fixed !== undefined;
+  const live = useWidgetState<string[]>(skip ? '' : LAYOUT_EVENT);
   useEffect(() => {
     if (skip) return;
     let active = true;
@@ -75,7 +85,8 @@ function useLayout(fixed: readonly string[] | undefined): readonly string[] | nu
       active = false;
     };
   }, [skip]);
-  return fixed ?? loaded;
+  const followed = useMemo(() => (live === undefined ? null : usableLayout(live)), [live]);
+  return fixed ?? followed ?? loaded;
 }
 
 export function Dock({ layout: fixed, mockData }: DockProps) {
@@ -132,6 +143,7 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
     <div
       ref={ref}
       className={styles.dock}
+      data-dock-root=""
       style={maxWidth ? ({ '--dock-max-width': `${maxWidth}px` } as CSSProperties) : undefined}
       onPointerDown={closePopoverUnlessOnPopoverTile}
       onContextMenu={onContextMenu}

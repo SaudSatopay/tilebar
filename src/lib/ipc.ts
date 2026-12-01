@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { AnchorRect } from './bindings/AnchorRect';
 import type { City } from './bindings/City';
+import type { DockEdge } from './bindings/DockEdge';
 import type { MediaCmd } from './bindings/MediaCmd';
 import type { RadioKind } from './bindings/RadioKind';
 import type { SettingsPatch } from './bindings/SettingsPatch';
@@ -61,6 +62,30 @@ export function searchCity(q: string): Promise<City[]> {
 /** `config.layout`: the ordered widget ids the dock renders (Rust starts services from it too). */
 export function getLayout(): Promise<string[]> {
   return invoke<string[]>('get_layout');
+}
+
+/**
+ * Sets the dock's widgets: Rust keeps the known ids in order, each once, saves them, starts and
+ * stops their services, emits `dock:layout`, and returns the saved layout. Rejects a layout
+ * without `apps` or with no known widget.
+ */
+export function setLayout(ids: readonly string[]): Promise<string[]> {
+  return invoke<string[]>('set_layout', { ids });
+}
+
+/** Opens the widget picker window; the dock is in edit mode (`dock:edit`) until it closes. */
+export function openWidgetPicker(): Promise<void> {
+  return invoke<void>('open_widget_picker');
+}
+
+/** Docks the dock on `edge` (saved; the new `dock:appearance` re-places it). */
+export function setEdge(edge: DockEdge): Promise<void> {
+  return invoke<void>('set_edge', { edge });
+}
+
+/** While dragging the dock: moves its window `dy` CSS px (down when positive) from its place; 0 puts it back. */
+export function setDockDragOffset(dy: number): Promise<void> {
+  return invoke<void>('set_dock_drag_offset', { dy });
 }
 
 /** Current settings, for the Settings window. */
@@ -145,9 +170,13 @@ export const cmd = {
   refreshClaude,
   searchCity,
   getLayout,
+  setLayout,
   getSettings,
   updateSettings,
   openSettingsWindow,
+  openWidgetPicker,
+  setEdge,
+  setDockDragOffset,
   showDockMenu,
   openSettings,
   setVolume,

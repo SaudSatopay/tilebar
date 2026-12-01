@@ -1,3 +1,4 @@
+import { useAppearance } from '../../lib/appearance';
 import { formatDate, formatTime } from '../../lib/format';
 import { cmd } from '../../lib/ipc';
 import { useMinute } from '../../lib/ticker';
@@ -14,7 +15,8 @@ import { weatherIcon } from './weatherIcon';
 export function Tile({ data }: { data: WeatherState | undefined }) {
   const now = useMinute();
   const { weekday, date } = formatDate(now);
-  const { time, meridiem } = formatTime(now);
+  // 12-hour until the appearance is known (and in mock mode, as in the reference).
+  const { time, meridiem } = formatTime(now, useAppearance()?.clock_24h ?? false);
   // Offline keeps the last good value, dimmed; with none yet it shows nothing.
   const showWeather = (data?.status === 'ok' || data?.status === 'offline') && data.temp !== null;
   const dimmed = data?.status === 'offline';

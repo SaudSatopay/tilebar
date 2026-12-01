@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { APP_NAME } from '../lib/app';
 import type { City } from '../lib/bindings/City';
+import type { DockEdge } from '../lib/bindings/DockEdge';
+import type { DockShape } from '../lib/bindings/DockShape';
+import type { DockSize } from '../lib/bindings/DockSize';
+import type { DockStyle } from '../lib/bindings/DockStyle';
 import type { SettingsPatch } from '../lib/bindings/SettingsPatch';
 import type { SettingsView } from '../lib/bindings/SettingsView';
 import type { TaskbarMode } from '../lib/bindings/TaskbarMode';
@@ -17,6 +21,33 @@ const MODES: ReadonlyArray<{ value: TaskbarMode; label: string }> = [
 const UNITS: ReadonlyArray<{ value: TempUnit; label: string }> = [
   { value: 'c', label: '°C' },
   { value: 'f', label: '°F' },
+];
+
+type Options<T> = ReadonlyArray<{ value: T; label: string }>;
+
+const EDGES: Options<DockEdge> = [
+  { value: 'bottom', label: 'Bottom' },
+  { value: 'top', label: 'Top' },
+];
+const SIZES: Options<DockSize> = [
+  { value: 's', label: 'Small' },
+  { value: 'm', label: 'Medium' },
+  { value: 'l', label: 'Large' },
+];
+const SHAPES: Options<DockShape> = [
+  { value: 'pill', label: 'Pill' },
+  { value: 'full_width', label: 'Full width' },
+];
+const STYLES: Options<DockStyle> = [
+  { value: 'glass', label: 'Glass' },
+  { value: 'solid_black', label: 'Solid black' },
+  { value: 'solid_white', label: 'Solid white' },
+];
+/** `null` follows Windows' short-time format. */
+const CLOCKS: Options<boolean | null> = [
+  { value: null, label: 'System' },
+  { value: false, label: '12-hour' },
+  { value: true, label: '24-hour' },
 ];
 
 export function SettingsRoot() {
@@ -66,6 +97,15 @@ export function SettingsRoot() {
       </fieldset>
 
       <section className={s.group}>
+        <h2 className={s.legend}>Dock</h2>
+        <Choice label="Position" options={EDGES} value={view.edge} onPick={(edge) => update({ edge })} />
+        <Choice label="Size" options={SIZES} value={view.size} onPick={(size) => update({ size })} />
+        <Choice label="Shape" options={SHAPES} value={view.shape} onPick={(shape) => update({ shape })} />
+        <Choice label="Style" options={STYLES} value={view.style} onPick={(style) => update({ style })} />
+        <Choice label="Clock" options={CLOCKS} value={view.clock_24h} onPick={(clock_24h) => update({ clock_24h })} />
+      </section>
+
+      <section className={s.group}>
         <h2 className={s.legend}>Weather</h2>
         <CityPicker current={view.city} onPick={(city) => update({ city })} />
         <fieldset className={s.inline}>
@@ -84,14 +124,26 @@ export function SettingsRoot() {
         </fieldset>
       </section>
 
-      <label className={s.row}>
-        <input
-          type="checkbox"
-          checked={view.launch_at_login}
-          onChange={(e) => update({ launch_at_login: e.target.checked })}
+      <section className={s.group}>
+        <h2 className={s.legend}>Options</h2>
+        <Switch label="Window previews" on={view.previews} onToggle={(previews) => update({ previews })} />
+        <Switch
+          label="Minimize animation"
+          on={view.minimize_animation}
+          onToggle={(minimize_animation) => update({ minimize_animation })}
         />
-        Launch at login
-      </label>
+        <Switch
+          label="Renew Claude sign-in"
+          on={view.claude_auto_renew}
+          onToggle={(claude_auto_renew) => update({ claude_auto_renew })}
+        />
+        <Switch
+          label="Show dock in screenshots"
+          on={view.glass_in_screenshots}
+          onToggle={(glass_in_screenshots) => update({ glass_in_screenshots })}
+        />
+        <Switch label="Launch at login" on={view.launch_at_login} onToggle={(launch_at_login) => update({ launch_at_login })} />
+      </section>
 
       <button
         type="button"
@@ -101,6 +153,45 @@ export function SettingsRoot() {
         Restore taskbar &amp; quit
       </button>
     </main>
+  );
+}
+
+/** A labelled row of radio buttons; picking the checked one sends nothing. */
+function Choice<T extends string | boolean | null>({
+  label,
+  options,
+  value,
+  onPick,
+}: {
+  label: string;
+  options: Options<T>;
+  value: T;
+  onPick: (value: T) => void;
+}) {
+  const id = useId();
+  return (
+    <div className={s.choice}>
+      <span id={id} className={s.choiceLabel}>
+        {label}
+      </span>
+      <div role="radiogroup" aria-labelledby={id} className={s.options}>
+        {options.map((o) => (
+          <label key={String(o.value)} className={s.row}>
+            <input type="radio" name={id} checked={value === o.value} onChange={() => onPick(o.value)} />
+            {o.label}
+          </label>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function Switch({ label, on, onToggle }: { label: string; on: boolean; onToggle: (on: boolean) => void }) {
+  return (
+    <label className={s.row}>
+      <input type="checkbox" checked={on} onChange={(e) => onToggle(e.target.checked)} />
+      {label}
+    </label>
   );
 }
 

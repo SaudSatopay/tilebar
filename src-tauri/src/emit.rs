@@ -61,20 +61,22 @@ impl<T: Serialize + PartialEq + Clone> Publisher<T> {
         Publisher { event, store, gate: Mutex::new(ChangeGate::default()) }
     }
 
-    fn publish(&self, value: T, sink: impl FnOnce(&'static str, &serde_json::Value)) {
+    /// Returns whether `value` was new (recorded and handed to `sink`).
+    fn publish(&self, value: T, sink: impl FnOnce(&'static str, &serde_json::Value)) -> bool {
         let json = match serde_json::to_value(&value) {
             Ok(j) => j,
             Err(e) => {
                 tracing::warn!("serialize failed for {}: {e}", self.event);
-                return;
+                return false;
             }
         };
         let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         if !gate.should_emit(&value) {
-            return;
+            return false;
         }
         self.store.set(self.event, json.clone());
         sink(self.event, &json);
+        true
     }
 }
 
@@ -91,11 +93,16 @@ impl<T: Serialize + PartialEq + Clone> ChangeEmitter<T> {
     }
 
     pub fn emit(&self, value: T) {
+        self.emit_changed(value);
+    }
+
+    /// [`emit`](Self::emit), returning whether the value was new (and so emitted).
+    pub fn emit_changed(&self, value: T) -> bool {
         self.publisher.publish(value, |event, json| {
             if let Err(e) = self.app.emit(event, json) {
                 tracing::warn!("emit {event} failed: {e}");
             }
-        });
+        })
     }
 }
 #[cfg(test)]
@@ -145,9 +152,9 @@ mod tests {
         let store = SnapshotStore::default();
         let p = Publisher::new("widget:t", store.clone());
         let mut sent = Vec::new();
-        p.publish(5, |e, j| sent.push((e, j.clone())));
-        p.publish(5, |e, j| sent.push((e, j.clone())));
-        p.publish(6, |e, j| sent.push((e, j.clone())));
+        assert!(p.publish(5, |e, j| sent.push((e, j.clone()))));
+        assert!(!p.publish(5, |e, j| sent.push((e, j.clone()))), "a repeat reports no change");
+        assert!(p.publish(6, |e, j| sent.push((e, j.clone()))));
         assert_eq!(sent, vec![("widget:t", serde_json::json!(5)), ("widget:t", serde_json::json!(6))]);
         assert_eq!(store.get("widget:t"), Some(serde_json::json!(6)));
     }
@@ -157,7 +164,7 @@ mod tests {
         let store = SnapshotStore::default();
         let p = Publisher::new("widget:u", store.clone());
         let mut called = false;
-        p.publish(Unserializable, |_, _| called = true);
+        assert!(!p.publish(Unserializable, |_, _| called = true));
         assert!(!called);
         assert!(store.get("widget:u").is_none());
         assert!(p.gate.lock().unwrap().last.is_none());

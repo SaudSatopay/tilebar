@@ -1,16 +1,32 @@
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import type { City } from '../lib/bindings/City';
+import type { SettingsPatch } from '../lib/bindings/SettingsPatch';
 import type { SettingsView } from '../lib/bindings/SettingsView';
 import { SettingsRoot } from './SettingsRoot';
 
 const riyadh: City = { name: 'Riyadh, Saudi Arabia', lat: 24.7, lon: 46.7 };
+const base: SettingsView = {
+  taskbar_mode: 'hide_completely',
+  city: null,
+  unit: 'c',
+  launch_at_login: true,
+  edge: 'bottom',
+  size: 'm',
+  shape: 'pill',
+  style: 'glass',
+  clock_24h: null,
+  previews: true,
+  minimize_animation: true,
+  claude_auto_renew: true,
+  glass_in_screenshots: false,
+};
 let view: SettingsView;
 let calls: Array<[string, Record<string, unknown> | undefined]>;
 
 beforeEach(() => {
-  view = { taskbar_mode: 'hide_completely', city: null, unit: 'c', launch_at_login: true };
+  view = { ...base };
   calls = [];
   mockIPC((name, args) => {
     calls.push([name, args as Record<string, unknown> | undefined]);
@@ -28,13 +44,70 @@ afterEach(() => clearMocks());
 const updates = () => calls.filter(([n]) => n === 'update_settings').map(([, a]) => a?.patch);
 
 test('renders the current values from get_settings', async () => {
-  view = { taskbar_mode: 'auto_hide', city: riyadh, unit: 'f', launch_at_login: false };
+  view = { ...base, taskbar_mode: 'auto_hide', city: riyadh, unit: 'f', launch_at_login: false };
   render(<SettingsRoot />);
   expect(await screen.findByRole('radio', { name: /Auto-hide/ })).toBeChecked();
   expect(screen.getByRole('radio', { name: /Hide completely/ })).not.toBeChecked();
   expect(screen.getByRole('checkbox', { name: /Launch at login/ })).not.toBeChecked();
   expect(screen.getByRole('radio', { name: '°F' })).toBeChecked();
   expect(screen.getByText('Riyadh, Saudi Arabia')).toBeInTheDocument();
+});
+
+test('renders the dock look, the clock and the switches from get_settings', async () => {
+  render(<SettingsRoot />);
+  for (const name of ['Bottom', 'Medium', 'Pill', 'Glass', 'System']) {
+    expect(await screen.findByRole('radio', { name })).toBeChecked();
+  }
+  for (const name of ['Window previews', 'Minimize animation', 'Renew Claude sign-in']) {
+    expect(screen.getByRole('checkbox', { name })).toBeChecked();
+  }
+  expect(screen.getByRole('checkbox', { name: 'Show dock in screenshots' })).not.toBeChecked();
+  cleanup();
+
+  view = {
+    ...base,
+    edge: 'top',
+    size: 'l',
+    shape: 'full_width',
+    style: 'solid_white',
+    clock_24h: false,
+    previews: false,
+    glass_in_screenshots: true,
+  };
+  render(<SettingsRoot />);
+  for (const name of ['Top', 'Large', 'Full width', 'Solid white', '12-hour']) {
+    expect(await screen.findByRole('radio', { name })).toBeChecked();
+  }
+  expect(screen.getByRole('radio', { name: 'System' })).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'Window previews' })).not.toBeChecked();
+  expect(screen.getByRole('checkbox', { name: 'Show dock in screenshots' })).toBeChecked();
+});
+
+test.each<[string, string, SettingsPatch]>([
+  ['radio', 'Top', { edge: 'top' }],
+  ['radio', 'Small', { size: 's' }],
+  ['radio', 'Large', { size: 'l' }],
+  ['radio', 'Full width', { shape: 'full_width' }],
+  ['radio', 'Solid black', { style: 'solid_black' }],
+  ['radio', 'Solid white', { style: 'solid_white' }],
+  ['radio', '12-hour', { clock_24h: false }],
+  ['radio', '24-hour', { clock_24h: true }],
+  ['checkbox', 'Window previews', { previews: false }],
+  ['checkbox', 'Minimize animation', { minimize_animation: false }],
+  ['checkbox', 'Renew Claude sign-in', { claude_auto_renew: false }],
+  ['checkbox', 'Show dock in screenshots', { glass_in_screenshots: true }],
+])('the %s "%s" sends only %j', async (role, name, patch) => {
+  render(<SettingsRoot />);
+  fireEvent.click(await screen.findByRole(role, { name }));
+  await waitFor(() => expect(updates()).toEqual([patch]));
+});
+
+test('choosing System for the clock sends clock_24h: null, back to Windows\' format', async () => {
+  view = { ...base, clock_24h: true };
+  render(<SettingsRoot />);
+  fireEvent.click(await screen.findByRole('radio', { name: 'System' }));
+  await waitFor(() => expect(updates()).toEqual([{ clock_24h: null }]));
+  expect(screen.getByRole('radio', { name: 'System' })).toBeChecked();
 });
 
 test('typing a city searches; choosing a result updates the city', async () => {

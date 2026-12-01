@@ -25,8 +25,9 @@ const all = [
 export const registry: Record<string, WidgetDef> = Object.fromEntries(all.map((w) => [w.id, w]));
 
 /**
- * Mirrors Rust `Config::default_layout()`. The dock renders `config.layout` from Rust
- * (`get_layout`); this is only its fallback when that can't be read, and the mock-mode layout.
+ * Mirrors Rust `Config::default_layout()`. The dock renders the layout from Rust (`dock:layout`,
+ * `get_layout`); this is only its fallback when that can't be read, and the mock-mode layout.
+ * Ids with no registered widget (the tray until its widget lands) are skipped.
  */
 export const DEFAULT_LAYOUT: readonly string[] = [
   'battery',
@@ -38,4 +39,5 @@ export const DEFAULT_LAYOUT: readonly string[] = [
   'screen-time',
   'claude-usage',
   'clock-weather',
+  'tray',
 ];

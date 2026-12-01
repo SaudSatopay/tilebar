@@ -13,7 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
-use super::geometry::{appbar_rect, dock_rect, granted_band, Edge, Rect};
+use super::geometry::{appbar_rect, dock_rect, granted_band, offset_y, Edge, Rect};
 use super::{dock_window, msgwindow};
 
 /// `APPBARDATA.uCallbackMessage`: the shell's AppBar notifications to the dock window.
@@ -173,6 +173,18 @@ impl AppBar {
         if let Some((area, scale)) = area {
             dock_window::place(HWND(hwnd as _), dock_rect(area, edge, scale, width_dip));
         }
+    }
+
+    /// Moves the dock `dy_dip` DIPs (down when positive) from where the last placement put it, for
+    /// a drag: the band and the stored placement are unchanged, so 0 (or the next reposition)
+    /// puts it back. No-op before the first placement.
+    pub fn set_drag_offset(&self, dy_dip: f64) {
+        let (hwnd, placed, scale) = {
+            let s = self.state();
+            let Some((area, scale)) = s.area else { return };
+            (s.hwnd, dock_rect(area, s.edge, scale, s.content_width_dip), scale)
+        };
+        dock_window::place(HWND(hwnd as _), offset_y(placed, dy_dip, scale));
     }
 
     /// `ABM_REMOVE`; maximized windows reclaim the band. No-op when not registered.

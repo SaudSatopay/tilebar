@@ -2,6 +2,8 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Dock } from "./dock/Dock";
+import { AppearanceRoot } from "./lib/appearance";
+import { PickerRoot } from "./picker/PickerRoot";
 import { PopoverRoot } from "./popover/PopoverRoot";
 import { SettingsRoot } from "./settings/SettingsRoot";
 import "./styles/tokens.css";
@@ -27,6 +29,8 @@ async function main() {
     root = <PopoverRoot />;
   } else if (label === "settings") {
     root = <SettingsRoot />;
+  } else if (label === "picker") {
+    root = <PickerRoot />;
   } else {
     let mockData: Record<string, unknown> | undefined;
     // `import.meta.env.DEV` is false in builds, so the fixtures never reach the bundle.
@@ -43,8 +47,12 @@ async function main() {
     }
     root = <Dock mockData={mockData} />;
   }
+  // Every window follows the dock's appearance (data-edge, data-size, data-shape, data-style and
+  // --size-factor on <html>, and useAppearance).
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-    <React.StrictMode>{root}</React.StrictMode>,
+    <React.StrictMode>
+      <AppearanceRoot>{root}</AppearanceRoot>
+    </React.StrictMode>,
   );
 }
 

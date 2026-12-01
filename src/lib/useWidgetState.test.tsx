@@ -56,6 +56,18 @@ test('an event arriving before the snapshot resolves wins over the stale snapsho
   expect(result.current).toEqual({ percent: 60 });
 });
 
+test('an empty event name subscribes to nothing', async () => {
+  const calls: string[] = [];
+  mockIPC((cmd) => {
+    calls.push(cmd);
+    return null;
+  });
+  const { result } = renderHook(() => useWidgetState<number>(''));
+  await new Promise((r) => setTimeout(r, 20));
+  expect(result.current).toBeUndefined();
+  expect(calls).toEqual([]);
+});
+
 test('unsubscribes on unmount', async () => {
   const calls: string[] = [];
   // No event mocking here, so the raw plugin:event|listen/unlisten calls are visible.

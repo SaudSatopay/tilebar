@@ -32,7 +32,7 @@ use crate::emit::SnapshotStore;
 use crate::services::Service;
 use crate::services::claude::{ClaudeService, RefreshReason};
 use crate::shell::dock_window;
-use crate::shell::geometry::Rect;
+use crate::shell::geometry::{Edge, Rect};
 
 const LABEL: &str = "popover";
 /// The popover's subclass id; arbitrary, unique per subclass proc (the dock's is 0x7442).
@@ -77,14 +77,20 @@ fn current() -> MutexGuard<'static, Option<Current>> {
     CURRENT.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Top-left corner (screen px) for a `size` popover: centered above `anchor_screen` with `gap`
-/// between them, kept `gap` inside `monitor`'s left, right and top edges and inside its bottom.
-/// A popover wider (taller) than the space pins to the left (top) margin.
-pub fn popover_position(anchor_screen: Rect, size: (i32, i32), monitor: Rect, gap: i32) -> (i32, i32) {
+/// Top-left corner (screen px) for a `size` popover, centered on `anchor_screen` with `gap`
+/// between them, kept `gap` inside `monitor`'s left and right edges:
+/// - `Bottom` dock: above the anchor, `gap` inside the top edge and inside the bottom.
+/// - `Top` dock: below the anchor, inside the top edge and `gap` inside the bottom.
+///
+/// A popover wider (taller) than the space pins to the left (top) side.
+pub fn popover_position(anchor_screen: Rect, size: (i32, i32), monitor: Rect, gap: i32, edge: Edge) -> (i32, i32) {
     let (w, h) = size;
     let center = anchor_screen.left + anchor_screen.width() / 2;
     let x = (center - w / 2).min(monitor.right - gap - w).max(monitor.left + gap);
-    let y = (anchor_screen.top - gap - h).min(monitor.bottom - h).max(monitor.top + gap);
+    let y = match edge {
+        Edge::Bottom => (anchor_screen.top - gap - h).min(monitor.bottom - h).max(monitor.top + gap),
+        Edge::Top => (anchor_screen.bottom + gap).min(monitor.bottom - gap - h).max(monitor.top),
+    };
     (x, y)
 }
 
@@ -318,7 +324,8 @@ pub fn set_popover_content_size(app: AppHandle, widget: String, width: f64, heig
         let Some(c) = cur.as_mut().filter(|c| c.widget == widget) else { return };
         let size = physical_size(width, height, c.scale);
         let gap = (GAP_DIP * c.scale).round() as i32;
-        let (x, y) = popover_position(c.anchor, size, c.work, gap);
+        // The dock is placed at the bottom until the shell follows the configured edge.
+        let (x, y) = popover_position(c.anchor, size, c.work, gap, Edge::Bottom);
         let first = std::mem::replace(&mut c.pending, false);
         (Rect { left: x, top: y, right: x + size.0, bottom: y + size.1 }, first)
     };
@@ -379,25 +386,38 @@ mod tests {
 
     #[test]
     fn centered_above_the_anchor() {
-        assert_eq!(popover_position(anchor(900, 952), (320, 200), FHD, 8), (766, 806));
+        assert_eq!(popover_position(anchor(900, 952), (320, 200), FHD, 8, Edge::Bottom), (766, 806));
     }
     #[test]
     fn clamped_to_the_left_edge_plus_gap() {
-        assert_eq!(popover_position(anchor(100, 152), (320, 200), FHD, 8), (8, 806));
+        assert_eq!(popover_position(anchor(100, 152), (320, 200), FHD, 8, Edge::Bottom), (8, 806));
     }
     #[test]
     fn clamped_to_the_right_edge_minus_gap() {
-        assert_eq!(popover_position(anchor(1880, 1910), (320, 200), FHD, 8), (1592, 806));
+        assert_eq!(popover_position(anchor(1880, 1910), (320, 200), FHD, 8, Edge::Bottom), (1592, 806));
     }
     #[test]
     fn too_tall_for_the_space_above_pins_to_the_top_margin() {
-        assert_eq!(popover_position(anchor(900, 952), (320, 1100), FHD, 8).1, 8);
+        assert_eq!(popover_position(anchor(900, 952), (320, 1100), FHD, 8, Edge::Bottom).1, 8);
     }
     #[test]
     fn stays_inside_the_work_area_bottom() {
         // A work area that ends above the anchor (the AppBar band): the popover never dips into it.
         let work = Rect { bottom: 1000, ..FHD };
-        assert_eq!(popover_position(anchor(900, 952), (320, 200), work, 8), (766, 800));
+        assert_eq!(popover_position(anchor(900, 952), (320, 200), work, 8, Edge::Bottom), (766, 800));
+    }
+    const TOP_ANCHOR: Rect = Rect { left: 900, top: 6, right: 952, bottom: 54 };
+    #[test]
+    fn popover_opens_below_for_top_edge() {
+        assert_eq!(popover_position(TOP_ANCHOR, (300, 200), FHD, 8, Edge::Top), (776, 62));
+    }
+    #[test]
+    fn below_a_top_dock_it_stays_inside_the_work_area() {
+        // Too tall for the space below: lifted to stay `gap` above the bottom...
+        assert_eq!(popover_position(TOP_ANCHOR, (300, 1050), FHD, 8, Edge::Top).1, 22);
+        // ...but never into the band above the work area: taller still pins to its top.
+        let work = Rect { top: 60, ..FHD };
+        assert_eq!(popover_position(TOP_ANCHOR, (300, 1100), work, 8, Edge::Top).1, 60);
     }
 
     #[test]

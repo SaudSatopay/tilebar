@@ -68,9 +68,15 @@ test('formatResetDay is day-of-month then short weekday', () => {
   expect(formatResetDay(new Date(2026, 9, 13, 9, 0).getTime())).toBe('13 Tue');
 });
 
-test('formatTime splits the time from the meridiem', () => {
-  expect(formatTime(new Date(2026, 9, 11, 23, 21))).toEqual({ time: '11:21', meridiem: 'PM' });
-  expect(formatTime(new Date(2026, 9, 11, 9, 5))).toEqual({ time: '9:05', meridiem: 'AM' });
+test('formatTime splits the time from the meridiem in 12-hour mode', () => {
+  expect(formatTime(new Date(2026, 9, 11, 23, 21), false)).toEqual({ time: '11:21', meridiem: 'PM' });
+  expect(formatTime(new Date(2026, 9, 11, 9, 5), false)).toEqual({ time: '9:05', meridiem: 'AM' });
+});
+
+test('formatTime in 24-hour mode has no meridiem', () => {
+  expect(formatTime(new Date(2026, 9, 11, 23, 21), true)).toEqual({ time: '23:21', meridiem: '' });
+  // Midnight is 00, never 24.
+  expect(formatTime(new Date(2026, 9, 11, 0, 5), true)).toEqual({ time: '00:05', meridiem: '' });
 });
 
 test('formatDate gives an upper-case weekday and a short date', () => {

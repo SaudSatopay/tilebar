@@ -7,6 +7,7 @@ pub mod fullscreen;
 pub mod geometry;
 pub mod idle;
 pub mod keys;
+pub mod locale;
 pub mod ms_settings;
 pub mod msgwindow;
 pub mod startup_timing;
@@ -21,7 +22,8 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SC_TASKLIST, WM_SYSCOMMAND};
 
-use crate::config::{self, Config};
+use crate::appearance;
+use crate::config::{self, Config, DockEdge};
 use geometry::{Edge, Rect};
 use msgwindow::ShellMsg;
 
@@ -34,6 +36,15 @@ impl From<RECT> for Rect {
 impl From<Rect> for RECT {
     fn from(r: Rect) -> Self {
         RECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+    }
+}
+
+impl From<DockEdge> for Edge {
+    fn from(edge: DockEdge) -> Self {
+        match edge {
+            DockEdge::Bottom => Edge::Bottom,
+            DockEdge::Top => Edge::Top,
+        }
     }
 }
 
@@ -110,6 +121,36 @@ pub fn set_dock_content_width(width: f64) {
     msgwindow::run_on_msg_thread(Box::new(move || appbar::APPBAR.set_content_width(width)));
 }
 
+/// Docks the dock on `edge` (the end of a drag, or Settings' Position): saves it, then publishes
+/// the appearance, which the shell follows.
+#[tauri::command(async)]
+pub fn set_edge(app: AppHandle, edge: DockEdge) -> Result<(), String> {
+    {
+        let state = app.state::<Mutex<Config>>();
+        let mut cfg = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if cfg.edge != edge {
+            let previous = std::mem::replace(&mut cfg.edge, edge);
+            if let Err(e) = cfg.save(&config::data_dir()) {
+                cfg.edge = previous;
+                return Err(format!("saving the edge: {e:#}"));
+            }
+        }
+    }
+    appearance::publish(&app);
+    Ok(())
+}
+
+/// While the dock is dragged: moves the dock window `dy` DIPs (CSS px, down when positive) from
+/// where it is placed, without touching the AppBar band. 0 puts it back.
+#[tauri::command]
+pub fn set_dock_drag_offset(dy: f64) {
+    if !dy.is_finite() {
+        tracing::warn!("set_dock_drag_offset: ignoring {dy}");
+        return;
+    }
+    msgwindow::run_on_msg_thread(Box::new(move || appbar::APPBAR.set_drag_offset(dy)));
+}
+
 /// The Start button: toggles the Start menu with `SC_TASKLIST` posted to the (hidden) taskbar
 /// (spec §14). Only if that can't be sent, it taps the Windows key instead.
 #[tauri::command]
@@ -128,4 +169,15 @@ pub fn start_menu() {
 #[tauri::command]
 pub fn quit_and_restore(app: AppHandle) {
     taskbar::quit_and_restore(&app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_config_edge_maps_to_the_shell_edge() {
+        assert_eq!(Edge::from(DockEdge::Bottom), Edge::Bottom);
+        assert_eq!(Edge::from(DockEdge::Top), Edge::Top);
+    }
 }

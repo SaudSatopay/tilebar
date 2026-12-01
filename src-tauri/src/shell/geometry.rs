@@ -71,9 +71,23 @@ pub fn dock_rect(monitor: Rect, edge: Edge, scale: f64, content_width_dip: f64) 
     Rect { left, top, right: left + width, bottom: top + height }
 }
 
+/// `r` moved `dy_dip` DIPs down (up when negative) at `scale`: the dock window during a drag.
+pub fn offset_y(r: Rect, dy_dip: f64, scale: f64) -> Rect {
+    let dy = px(dy_dip, scale);
+    Rect { top: r.top + dy, bottom: r.bottom + dy, ..r }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offset_y_moves_vertically_in_physical_px() {
+        let docked = dock_rect(FHD, Edge::Bottom, 1.0, 1000.0);
+        assert_eq!(offset_y(docked, -100.0, 1.0), Rect { left: 460, top: 914, right: 1460, bottom: 974 });
+        assert_eq!(offset_y(docked, -100.0, 1.5), Rect { top: 864, bottom: 924, ..docked });
+        assert_eq!(offset_y(docked, 0.0, 1.5), docked);
+    }
 
     const FHD: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };
     #[test] fn appbar_rect_bottom_100pct() { assert_eq!(appbar_rect(FHD, Edge::Bottom, 1.0), Rect { left: 0, top: 1014, right: 1920, bottom: 1080 }); }

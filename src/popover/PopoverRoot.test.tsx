@@ -43,15 +43,17 @@ const counter = (id: string) =>
   defineWidget<{ n: number }>({
     id,
     name: id,
+    description: '',
     group: 'Test',
     event: `widget:${id}`,
     Tile: () => null,
     Popover: ({ data }) => <p>{`${id} ${data?.n ?? 'none'}`}</p>,
   });
-const plain = defineWidget({ id: 'plain', name: 'Plain', group: 'Test', event: 'widget:plain', Tile: () => null });
+const plain = defineWidget({ id: 'plain', name: 'Plain', description: '', group: 'Test', event: 'widget:plain', Tile: () => null });
 const broken = defineWidget<{ n: number }>({
   id: 'broken',
   name: 'Broken',
+  description: '',
   group: 'Test',
   event: 'widget:broken',
   Tile: () => null,
@@ -59,7 +61,7 @@ const broken = defineWidget<{ n: number }>({
     throw new Error('popover bug');
   },
 });
-const empty = defineWidget({ id: 'empty', name: 'Empty', group: 'Test', event: '', Tile: () => null, Popover: () => null });
+const empty = defineWidget({ id: 'empty', name: 'Empty', description: '', group: 'Test', event: '', Tile: () => null, Popover: () => null });
 const widgets = { alpha: counter('alpha'), beta: counter('beta'), plain, broken, empty } as Record<string, WidgetDef>;
 
 const named = (cmd: string) => calls.filter(([c]) => c === cmd);
