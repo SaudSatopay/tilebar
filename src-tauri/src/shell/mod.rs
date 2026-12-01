@@ -61,12 +61,12 @@ pub fn setup(app: &App) -> anyhow::Result<()> {
     let dock = app.get_webview_window("dock").context("dock window missing")?;
     let hwnd = dock_window::install(&dock)?;
     hide_taskbar(app);
-    let (edge, dock_metrics) = {
+    let (edge, dock_metrics, factor) = {
         let state = app.state::<Mutex<Config>>();
         let cfg = state.lock().unwrap_or_else(PoisonError::into_inner);
-        (Edge::from(cfg.edge), metrics(cfg.size, cfg.shape))
+        (Edge::from(cfg.edge), metrics(cfg.size, cfg.shape), appearance::size_factor(cfg.size))
     };
-    appbar::APPBAR.set_placement(edge, dock_metrics); // not registered yet: only recorded
+    appbar::APPBAR.set_placement(edge, dock_metrics, factor); // not registered yet: only recorded
     appbar::APPBAR.register(hwnd, edge);
     appbar::APPBAR.reposition();
     dock_window::show_no_activate(hwnd);
@@ -119,9 +119,10 @@ fn spawn_appearance_listener() -> std::io::Result<()> {
             }
             let edge = Edge::from(latest.edge);
             let dock_metrics = metrics(latest.size, latest.shape);
+            let factor = latest.size_factor;
             msgwindow::run_on_msg_thread(Box::new(move || {
                 let before = appbar::APPBAR.size_factor();
-                appbar::APPBAR.set_placement(edge, dock_metrics);
+                appbar::APPBAR.set_placement(edge, dock_metrics, factor);
                 if appbar::APPBAR.size_factor() != before {
                     // The apps re-extract their icons at the new pixel size.
                     msgwindow::broadcast(ShellMsg::DisplayChanged);

@@ -13,8 +13,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
-use super::geometry::{appbar_rect, dock_rect, granted_band, metrics, offset_y, DockMetrics, Edge, Rect};
-use crate::config::{DockShape, DockSize};
+use super::geometry::{appbar_rect, dock_rect, granted_band, offset_y, DockMetrics, Edge, Rect};
 use super::{dock_window, msgwindow};
 
 /// `APPBARDATA.uCallbackMessage`: the shell's AppBar notifications to the dock window.
@@ -31,6 +30,14 @@ static REPOSITION_PENDING: AtomicBool = AtomicBool::new(false);
 
 pub struct AppBar {
     state: Mutex<State>,
+}
+
+/// The window width in DIPs for a dock whose content measures `layout_dip` layout px. The
+/// frontend reports layout px (its ResizeObserver, measured in Edge 158: an element with
+/// `zoom: 1.167` and 1000 px of content reports 999.98), but the zoomed root paints
+/// `layout * factor` px (its `getBoundingClientRect` is 1167). Rust applies the zoom here.
+pub fn visual_width_dip(layout_dip: f64, size_factor: f64) -> f64 {
+    layout_dip * size_factor
 }
 
 /// What a placement change asks of the AppBar.
@@ -60,7 +67,11 @@ struct State {
     hwnd: isize,
     edge: Edge,
     metrics: DockMetrics,
+    /// The CSS zoom of the dock root for the size (`appearance::size_factor`).
+    size_factor: f64,
     registered: bool,
+    /// The dock's content width in layout px, as the frontend measures it (before the root's
+    /// zoom; see [`visual_width_dip`]).
     content_width_dip: f64,
     /// The band `granted_band` produced at the last `ABM_SETPOS`, and the rect that call
     /// reserved. A reposition that computes the same band skips `ABM_SETPOS`.
@@ -107,6 +118,7 @@ impl AppBar {
                 edge: Edge::Bottom,
                 // `metrics(M, Pill)` (v1's look), until the config's placement arrives.
                 metrics: DockMetrics { height_dip: 60.0, gap_dip: 6.0, side_margin_dip: 16.0 },
+                size_factor: 1.0,
                 registered: false,
                 content_width_dip: INITIAL_CONTENT_WIDTH_DIP,
                 granted: None,
@@ -140,17 +152,22 @@ impl AppBar {
         self.state().edge
     }
 
-    /// The dock's current size relative to M (S 0.867, M 1, L 1.167): what scales icons.
+    /// The dock root's zoom for its size (S 0.867, M 1, L 1.167), as `set_placement` got it
+    /// from `appearance::size_factor`: the one source, also behind `--size-factor`.
     pub fn size_factor(&self) -> f64 {
-        self.state().metrics.height_dip / metrics(DockSize::M, DockShape::Pill).height_dip
+        self.state().size_factor
     }
 
-    /// Records the wanted edge and metrics and says what applying them takes. Win32-free.
-    fn store_placement(&self, edge: Edge, metrics: DockMetrics) -> PlacementChange {
+    /// Records the wanted edge, metrics and zoom and says what applying them takes. Win32-free.
+    fn store_placement(&self, edge: Edge, metrics: DockMetrics, size_factor: f64) -> PlacementChange {
         let mut s = self.state();
-        let change = placement_change((s.edge, s.metrics), (edge, metrics));
+        let mut change = placement_change((s.edge, s.metrics), (edge, metrics));
+        if change == PlacementChange::None && s.size_factor != size_factor {
+            change = PlacementChange::Reposition;
+        }
         s.edge = edge;
         s.metrics = metrics;
+        s.size_factor = size_factor;
         change
     }
 
@@ -158,9 +175,9 @@ impl AppBar {
     /// repositions; new metrics on the same edge only reposition; the same placement does
     /// nothing. Before the AppBar is registered it only records them for `register`. Runs on the
     /// msgwindow thread, like every Win32 call here.
-    pub fn set_placement(&self, edge: Edge, metrics: DockMetrics) {
+    pub fn set_placement(&self, edge: Edge, metrics: DockMetrics, size_factor: f64) {
         let old_edge = self.edge();
-        let change = self.store_placement(edge, metrics);
+        let change = self.store_placement(edge, metrics, size_factor);
         let (hwnd, registered) = {
             let s = self.state();
             (s.hwnd, s.registered)
@@ -240,23 +257,23 @@ impl AppBar {
             let mut s = self.state();
             s.granted = Some((band, reserved));
             s.area = Some((area, scale));
-            s.content_width_dip
+            visual_width_dip(s.content_width_dip, s.size_factor)
         };
         dock_window::place(HWND(hwnd as _), dock_rect(area, edge, scale, width, &m));
     }
 
-    /// Re-centers the dock for a new content width (DIPs) inside the current band.
+    /// Re-centers the dock for a new content width (layout px, before the zoom) inside the current band.
     pub fn set_content_width(&self, width_dip: f64) {
-        let (hwnd, edge, m, area) = {
+        let (hwnd, edge, m, area, factor) = {
             let mut s = self.state();
             if s.content_width_dip == width_dip {
                 return;
             }
             s.content_width_dip = width_dip;
-            (s.hwnd, s.edge, s.metrics, s.area)
+            (s.hwnd, s.edge, s.metrics, s.area, s.size_factor)
         };
         if let Some((area, scale)) = area {
-            dock_window::place(HWND(hwnd as _), dock_rect(area, edge, scale, width_dip, &m));
+            dock_window::place(HWND(hwnd as _), dock_rect(area, edge, scale, visual_width_dip(width_dip, factor), &m));
         }
     }
 
@@ -267,7 +284,8 @@ impl AppBar {
         let (hwnd, placed, scale) = {
             let s = self.state();
             let Some((area, scale)) = s.area else { return };
-            (s.hwnd, dock_rect(area, s.edge, scale, s.content_width_dip, &s.metrics), scale)
+            let width = visual_width_dip(s.content_width_dip, s.size_factor);
+            (s.hwnd, dock_rect(area, s.edge, scale, width, &s.metrics), scale)
         };
         dock_window::place(HWND(hwnd as _), offset_y(placed, dy_dip, scale));
     }
@@ -312,6 +330,8 @@ pub(super) fn on_reposition_message() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{DockShape, DockSize};
+    use crate::shell::geometry::metrics;
 
     fn m(size: DockSize, shape: DockShape) -> DockMetrics {
         metrics(size, shape)
@@ -341,12 +361,12 @@ mod tests {
     #[test]
     fn taskbar_created_reregisters_current_edge() {
         let bar = AppBar::new();
-        assert_eq!(bar.store_placement(Edge::Top, m(DockSize::L, DockShape::FullWidth)), PlacementChange::Reregister);
+        assert_eq!(bar.store_placement(Edge::Top, m(DockSize::L, DockShape::FullWidth), 1.167), PlacementChange::Reregister);
         // What `reregister_current` registers on, and what `edge()` reports: the stored edge.
         assert_eq!(bar.edge(), Edge::Top);
-        assert_eq!(bar.store_placement(Edge::Top, m(DockSize::L, DockShape::FullWidth)), PlacementChange::None);
+        assert_eq!(bar.store_placement(Edge::Top, m(DockSize::L, DockShape::FullWidth), 1.167), PlacementChange::None);
         assert_eq!(bar.edge(), Edge::Top);
-        bar.store_placement(Edge::Bottom, MP());
+        bar.store_placement(Edge::Bottom, MP(), 1.0);
         assert_eq!(bar.edge(), Edge::Bottom);
     }
 
@@ -354,9 +374,25 @@ mod tests {
     fn size_factor_follows_the_stored_height() {
         let bar = AppBar::new();
         assert_eq!(bar.size_factor(), 1.0);
-        bar.store_placement(Edge::Bottom, m(DockSize::L, DockShape::Pill));
+        bar.store_placement(Edge::Bottom, m(DockSize::L, DockShape::Pill), 1.167);
         assert!((bar.size_factor() - 1.167).abs() < 0.001);
-        bar.store_placement(Edge::Bottom, m(DockSize::S, DockShape::FullWidth));
+        bar.store_placement(Edge::Bottom, m(DockSize::S, DockShape::FullWidth), 0.867);
         assert!((bar.size_factor() - 0.867).abs() < 0.001);
+    }
+
+    #[test]
+    fn a_zoom_only_change_repositions() {
+        let bar = AppBar::new();
+        bar.store_placement(Edge::Bottom, MP(), 1.0);
+        assert_eq!(bar.store_placement(Edge::Bottom, MP(), 1.2), PlacementChange::Reposition);
+        assert_eq!(bar.size_factor(), 1.2);
+    }
+
+    #[test]
+    fn content_width_applies_size_factor() {
+        // The frontend reports layout px; the zoomed root paints layout * factor.
+        assert_eq!(visual_width_dip(1000.0, 1.0), 1000.0);
+        assert_eq!(visual_width_dip(1000.0, 1.167), 1167.0);
+        assert!((visual_width_dip(1000.0, 0.867) - 867.0).abs() < 1e-9);
     }
 }

@@ -453,7 +453,14 @@ fn icon_px() -> u32 {
     let dock = crate::shell::dock_window::hwnd();
     let dpi = if dock.is_invalid() { 0 } else { unsafe { GetDpiForWindow(dock) } };
     let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
-    (ICON_DIP * scale * crate::shell::appbar::APPBAR.size_factor()).ceil() as u32
+    icon_px_for(scale, crate::shell::appbar::APPBAR.size_factor())
+}
+
+/// `ICON_DIP` at `scale` and the dock's zoom `factor`, rounded up. Rounded to 1/1000 px first so
+/// float noise (56.00000000000001) can't add a pixel.
+fn icon_px_for(scale: f64, factor: f64) -> u32 {
+    let px = ICON_DIP * scale * factor;
+    ((px * 1000.0).round() / 1000.0).ceil() as u32
 }
 
 /// Initializes COM (STA) for its lifetime if this thread hasn't already; harmless if it has.
@@ -492,6 +499,14 @@ pub(crate) fn prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_px_ignores_float_noise_and_rounds_up() {
+        assert_eq!(icon_px_for(1.5, 7.0 / 6.0), 56); // 32 * 1.5 * 7/6 = 56.00000000000001
+        assert_eq!(icon_px_for(1.0, 1.0), 32);
+        assert_eq!(icon_px_for(1.0, 1.167), 38); // 37.344
+        assert_eq!(icon_px_for(1.0, 0.867), 28); // 27.744
+    }
 
     fn batch(events: Vec<Event>) -> (Batch, bool) {
         let mut b = Batch::default();

@@ -7,8 +7,17 @@
   zoom: var(--size-factor, 1);
 }
 
+/* A px max-width on a zoomed element is a layout length: it paints at cap * zoom (measured in
+   Edge 158). Dock.tsx sets --dock-max-width to the
+   visual cap (screen width minus the side margins), so divide the zoom out. The extra :root
+   outranks the module's .dock rule, and the full-width rule below ties it and comes later. Without the variable the declaration is invalid and the
+   cap is none. */
+:root [data-dock-root] {
+  max-width: calc(var(--dock-max-width) / var(--size-factor, 1));
+}
+
 /* Full width: the bar spans the window (Rust makes the window the monitor's width), its tiles
-   stay centered, and its corners are square on the screen-edge side. */
+   stay centered (a % width is not scaled by the zoom), and its corners are square on the screen-edge side. */
 [data-shape="full_width"] [data-dock-root] {
   width: 100%;
   max-width: none;

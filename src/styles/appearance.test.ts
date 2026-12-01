@@ -18,6 +18,16 @@ test('the dock root scales with the size factor', () => {
   expect(rule('[data-dock-root]')).toContain('zoom: var(--size-factor, 1)');
 });
 
+test('the zoom is divided out of the px cap so it stays the visual cap', () => {
+  const r = rule(':root [data-dock-root]');
+  expect(r).toContain('max-width: calc(var(--dock-max-width) / var(--size-factor, 1))');
+});
+
+test('the size factor comes from Rust only: no number is copied into the CSS', () => {
+  expect(css).not.toMatch(/0\.867|1\.167/);
+  expect(css).not.toMatch(/^s*--size-factors*:/m);
+});
+
 test('full width squares the edge-side corners, one rule per edge', () => {
   const bottom = rule('[data-shape="full_width"][data-edge="bottom"] [data-dock-root]');
   expect(bottom).toContain('border-bottom-left-radius: 0');

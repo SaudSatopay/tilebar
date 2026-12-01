@@ -97,7 +97,9 @@ pub fn granted_band(queried: Rect, edge: Edge, scale: f64, m: &DockMetrics) -> R
 /// `Bottom`).
 pub fn dock_rect(monitor: Rect, edge: Edge, scale: f64, content_width_dip: f64, m: &DockMetrics) -> Rect {
     let height = px(m.height_dip, scale);
-    let gap = px(m.gap_dip, scale);
+    // The band's rounded thickness minus the rounded height, so the dock fills its band exactly
+    // (rounding height and gap separately can leave a 1 px overlap at fractional scales).
+    let gap = band_thickness(scale, m) - height;
     let max_width = (monitor.width() - 2 * px(m.side_margin_dip, scale)).max(0);
     let width = if m.is_full_width() { monitor.width() } else { px(content_width_dip, scale).clamp(0, max_width) };
     let left = monitor.left + (monitor.width() - width) / 2;
@@ -167,6 +169,22 @@ mod tests {
         let r = dock_rect(FHD, Edge::Top, 1.0, 800.0, &metrics(DockSize::S, DockShape::Pill));
         assert_eq!((r.top, r.bottom), (6, 58));
         assert_eq!((r.left, r.right), (560, 1360));
+    }
+    #[test]
+    fn the_dock_fills_its_band_at_every_size_shape_and_scale() {
+        for size in [DockSize::S, DockSize::M, DockSize::L] {
+            for shape in [DockShape::Pill, DockShape::FullWidth] {
+                for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+                    let mm = metrics(size, shape);
+                    let label = format!("{size:?} {shape:?} {scale}");
+                    // The dock spans the band's thickness from the edge: gap + height == band.
+                    let bottom = dock_rect(FHD, Edge::Bottom, scale, 900.0, &mm);
+                    assert_eq!(bottom.top, appbar_rect(FHD, Edge::Bottom, scale, &mm).top, "{label}");
+                    let top = dock_rect(FHD, Edge::Top, scale, 900.0, &mm);
+                    assert_eq!(top.bottom, appbar_rect(FHD, Edge::Top, scale, &mm).bottom, "{label}");
+                }
+            }
+        }
     }
     #[test]
     fn full_width_band_has_no_gap() {
