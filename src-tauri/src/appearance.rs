@@ -78,7 +78,6 @@ pub fn publish(app: &AppHandle) {
 /// A new receiver for every appearance change published from now on (not the current one: read
 /// that with [`appearance_of`] from the config). Drain it: the channel is unbounded. Dropping the
 /// receiver unsubscribes on the next change.
-#[allow(dead_code, reason = "the shell, glass and previews (v2 lanes A, B, D) subscribe")]
 pub fn subscribe() -> Receiver<Appearance> {
     let (tx, rx) = mpsc::channel();
     SUBSCRIBERS.lock().unwrap_or_else(PoisonError::into_inner).push(tx);
