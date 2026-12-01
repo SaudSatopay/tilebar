@@ -105,7 +105,13 @@ function Card({ def, added, onAdd }: { def: WidgetDef; added: boolean; onAdd: ()
         <span className={s.name}>{def.name}</span>
         <span className={s.desc}>{def.description}</span>
       </div>
-      <button type="button" className={s.add} disabled={added} onClick={onAdd}>
+      <button
+        type="button"
+        className={s.add}
+        disabled={added}
+        aria-label={`${added ? 'Added' : 'Add'} ${def.name}`}
+        onClick={onAdd}
+      >
         {added ? 'Added' : 'Add'}
       </button>
     </li>

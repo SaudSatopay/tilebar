@@ -31,6 +31,8 @@ interface Press {
   from: number;
   slot: HTMLElement;
   rects: DOMRect[];
+  /** The root's CSS zoom: pointer and rect coordinates are visual px, a child's transform is not. */
+  zoom: number;
   active: boolean;
 }
 
@@ -46,6 +48,12 @@ function markerX(rects: readonly DOMRect[], from: number, to: number, rootLeft: 
   return x - rootLeft - 1; // centred on the 2 px marker
 }
 
+/** The root's effective CSS `zoom` (the dock's size S / M / L), 1 when there is none. */
+function zoomOf(root: HTMLElement): number {
+  const z = parseFloat(getComputedStyle(root).zoom);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}
+
 interface Options {
   enabled: boolean;
   /** The dock element; its direct `[data-widget]` children are the slots, in order. */
@@ -59,7 +67,10 @@ interface Options {
 /**
  * Pointer drag-to-reorder for the dock's slots in edit mode. The dragged slot follows the pointer
  * with a CSS transform (set on the element, no re-render per move) and `drag` says where the drop
- * marker goes. Pointer capture is on the dock element: spread the three handlers onto it.
+ * marker goes. The pointer is captured on the dock element once the drag starts (so a plain click
+ * still clicks). Anything that ends the pointer's grip (cancel, lost capture, a move with no
+ * button down, a right-button press, Esc, edit mode ending) drops the drag. Spread the handlers
+ * onto the dock element.
  */
 export function useReorder({ enabled, rootRef, canDrag, onMove }: Options) {
   const press = useRef<Press | null>(null);
@@ -99,7 +110,12 @@ export function useReorder({ enabled, rootRef, canDrag, onMove }: Options) {
   const onPointerDown = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
       const root = rootRef.current;
-      if (!enabled || !root || e.button !== 0 || press.current) return;
+      if (!enabled || !root) return;
+      if (press.current) {
+        if (e.button !== 0) finish(false); // a second button cancels
+        return;
+      }
+      if (e.button !== 0) return;
       const target = e.target as Element;
       if (target.closest('[data-edit-badge]')) return;
       const slot = target.closest<HTMLElement>('[data-widget]');
@@ -111,9 +127,9 @@ export function useReorder({ enabled, rootRef, canDrag, onMove }: Options) {
         from: slots.indexOf(slot),
         slot,
         rects: slots.map((s) => s.getBoundingClientRect()),
+        zoom: zoomOf(root),
         active: false,
       };
-      root.setPointerCapture?.(e.pointerId);
     },
     [enabled, rootRef, canDrag],
   );
@@ -123,17 +139,21 @@ export function useReorder({ enabled, rootRef, canDrag, onMove }: Options) {
       const p = press.current;
       const root = rootRef.current;
       if (!p || !root || e.pointerId !== p.pointerId) return;
+      if (e.buttons === 0) return finish(false); // the release was missed
       const dx = e.clientX - p.startX;
-      if (!p.active && Math.abs(dx) < DRAG_THRESHOLD) return;
-      p.active = true;
+      if (!p.active) {
+        if (Math.abs(dx) < DRAG_THRESHOLD) return;
+        p.active = true;
+        root.setPointerCapture?.(p.pointerId);
+      }
       p.slot.setAttribute('data-dragging', '');
-      p.slot.style.transform = `translateX(${dx}px)`;
+      p.slot.style.transform = `translateX(${dx / p.zoom}px)`;
       const to = dropIndex(
         e.clientX,
         p.rects.map((r) => r.left + r.width / 2),
         p.from,
       );
-      const marker = markerX(p.rects, p.from, to, root.getBoundingClientRect().left);
+      const marker = markerX(p.rects, p.from, to, root.getBoundingClientRect().left) / p.zoom;
       setDrag((d) => (d && d.from === p.from && d.to === to && d.marker === marker ? d : { from: p.from, to, marker }));
     },
     [rootRef],
@@ -155,5 +175,5 @@ export function useReorder({ enabled, rootRef, canDrag, onMove }: Options) {
 
   const onPointerCancel = useCallback(() => finish(false), [finish]);
 
-  return { drag, handlers: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel } };
+  return { drag, handlers: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onLostPointerCapture: onPointerCancel } };
 }

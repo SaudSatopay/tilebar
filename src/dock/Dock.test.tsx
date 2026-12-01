@@ -511,8 +511,14 @@ function layOut(root: HTMLElement) {
   root.getBoundingClientRect = () => ({ left: 0, right: 300, top: 0, bottom: 60, width: 300, height: 60, x: 0, y: 0 }) as DOMRect;
 }
 
-const press = (el: Element, type: string, x: number, id = 1) =>
-  fireEvent(el, Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x }), { pointerId: id }));
+const press = (el: Element, type: string, x: number, id = 1, button = 0) =>
+  fireEvent(
+    el,
+    Object.assign(
+      new MouseEvent(type, { bubbles: true, cancelable: true, button, buttons: type === 'pointerup' ? 0 : 1, clientX: x }),
+      { pointerId: id },
+    ),
+  );
 
 test('drag_reorder_calls_setLayout_with_moved_layout', async () => {
   const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
@@ -579,8 +585,10 @@ test('a hidden tile and an unrendered id keep their places when another tile mov
 // --- Drag the dock to the other edge ---
 
 const edgeCalls = () => calls.map(([c]) => c).filter((c) => c === 'set_dock_drag_offset' || c === 'set_edge');
-const pointer = (el: Element, type: string, screenY: number) =>
-  fireEvent(el, Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, screenY }), { pointerId: 7 }));
+const offsetsSent = () => calls.filter(([c]) => c === 'set_dock_drag_offset').map(([, a]) => (a as { dy: number }).dy);
+const escapeCalls = () => calls.filter(([c]) => c === 'set_drag_escape').map(([, a]) => (a as { active: boolean }).active);
+const pointer = (el: Element, type: string, screenY: number, button = 0, buttons = type === 'pointerup' ? 0 : 1) =>
+  fireEvent(el, Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button, buttons, screenY }), { pointerId: 7 }));
 
 test('dragging the dock background to the top half docks it at the top', async () => {
   vi.spyOn(window.screen, 'height', 'get').mockReturnValue(1080);
@@ -591,6 +599,7 @@ test('dragging the dock background to the top half docks it at the top', async (
   await waitFor(() => expect(calls.find(([c]) => c === 'set_dock_drag_offset')?.[1]).toEqual({ dy: -730 }));
   pointer(dock, 'pointerup', 300);
   await waitFor(() => expect(edgeCalls()).toEqual(['set_dock_drag_offset', 'set_dock_drag_offset', 'set_edge']));
+  expect(escapeCalls()).toEqual([true, false]);
   expect(calls.find(([c]) => c === 'set_edge')?.[1]).toEqual({ edge: 'top' });
 });
 
@@ -608,4 +617,153 @@ test('a press on a tile never drags the dock, and edit mode turns the edge drag 
   pointer(dock, 'pointerup', 300);
   await new Promise((r) => setTimeout(r, 50));
   expect(edgeCalls()).toEqual([]);
+});
+
+/** Starts an edge drag past the threshold and waits for its first offset. */
+async function startEdgeDrag(container: HTMLElement) {
+  const dock = container.firstElementChild as HTMLElement;
+  pointer(dock, 'pointerdown', 1030);
+  pointer(dock, 'pointermove', 500);
+  await waitFor(() => expect(offsetsSent()).toEqual([-530]));
+  expect(escapeCalls()).toEqual([true]);
+  return dock;
+}
+const settle = () => new Promise((r) => setTimeout(r, 30));
+const lostCapture = (el: Element, pointerId: number) =>
+  fireEvent(el, Object.assign(new Event('lostpointercapture', { bubbles: true }), { pointerId }));
+
+test('right_click_cancels_edge_drag', async () => {
+  const { container } = render(<Dock layout={['battery', 'apps']} />);
+  const dock = await startEdgeDrag(container);
+  pointer(dock, 'pointerdown', 500, 2, 2);
+  const menu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+  fireEvent(dock, menu);
+  await waitFor(() => expect(offsetsSent()).toEqual([-530, 0]));
+  expect(menu.defaultPrevented).toBe(true);
+  expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
+  pointer(dock, 'pointerup', 500);
+  await settle();
+  expect(calls.map(([c]) => c)).not.toContain('set_edge');
+  expect(escapeCalls()).toEqual([true, false]);
+  // The next right-click is an ordinary one again.
+  fireEvent.contextMenu(dock);
+  await waitFor(() => expect(calls.map(([c]) => c)).toContain('show_dock_menu'));
+});
+
+test('drag_cancel_event_cancels', async () => {
+  const { container } = render(<Dock layout={['battery', 'apps']} />);
+  const dock = await startEdgeDrag(container);
+  await act(() => emit('dock:drag-cancel', null));
+  await waitFor(() => expect(offsetsSent()).toEqual([-530, 0]));
+  pointer(dock, 'pointerup', 500);
+  await settle();
+  expect(calls.map(([c]) => c)).not.toContain('set_edge');
+  expect(escapeCalls()).toEqual([true, false]);
+});
+
+test('escape_hotkey_released_on_every_exit', async () => {
+  // Release, Esc key, lost capture, pointer cancel, a move with no button down, unmount.
+  const exits: Array<[string, (dock: HTMLElement) => void]> = [
+    ['release', (d) => pointer(d, 'pointerup', 500)],
+    ['keydown', () => void fireEvent.keyDown(window, { key: 'Escape' })],
+    ['lost capture', (d) => lostCapture(d, 7)],
+    ['cancel', (d) => pointer(d, 'pointercancel', 500)],
+    ['no button', (d) => pointer(d, 'pointermove', 480, 0, 0)],
+  ];
+  for (const [name, exit] of exits) {
+    calls.length = 0;
+    const { container, unmount } = render(<Dock layout={['battery', 'apps']} />);
+    const dock = await startEdgeDrag(container);
+    exit(dock);
+    await waitFor(() => expect(escapeCalls(), name).toEqual([true, false]));
+    await waitFor(() => expect(offsetsSent(), name).toEqual([-530, 0]));
+    unmount();
+  }
+  calls.length = 0;
+  const { container, unmount } = render(<Dock layout={['battery', 'apps']} />);
+  await startEdgeDrag(container);
+  unmount();
+  await waitFor(() => expect(escapeCalls()).toEqual([true, false]));
+  expect(offsetsSent()).toEqual([-530, 0]);
+});
+
+test('lost_capture_cancels_and_resets_offset: a later drag works again', async () => {
+  const { container } = render(<Dock layout={['battery', 'apps']} />);
+  const dock = await startEdgeDrag(container);
+  lostCapture(dock, 7);
+  await waitFor(() => expect(offsetsSent()).toEqual([-530, 0]));
+  calls.length = 0;
+  pointer(dock, 'pointerdown', 1030);
+  pointer(dock, 'pointermove', 500);
+  await waitFor(() => expect(offsetsSent()).toEqual([-530]));
+});
+
+test('background_click_without_drag_still_clicks', async () => {
+  // Every tile renders nothing: the bare dock's Start button is outside any slot.
+  const { container } = render(
+    <Dock layout={['battery']} mockData={{ battery: { present: false, percent: 0, charging: false } }} />,
+  );
+  const start = screen.getByRole('button', { name: 'Start' });
+  const dock = container.firstElementChild as HTMLElement;
+  const capture = vi.fn();
+  dock.setPointerCapture = capture;
+  pointer(start, 'pointerdown', 1030);
+  pointer(dock, 'pointermove', 1032);
+  pointer(start, 'pointerup', 1032);
+  fireEvent.click(start);
+  await waitFor(() => expect(calls.map(([c]) => c)).toContain('start_menu'));
+  expect(capture).not.toHaveBeenCalled();
+  // A background press that stays under the threshold captures nothing either.
+  pointer(dock, 'pointerdown', 1030);
+  pointer(dock, 'pointermove', 1035);
+  pointer(dock, 'pointerup', 1035);
+  expect(capture).not.toHaveBeenCalled();
+  expect(edgeCalls()).toEqual([]);
+});
+
+test('hidden_tile_removable_in_edit_mode', async () => {
+  const { container } = await renderEditing(['battery', 'apps'], {
+    'widget:battery': { present: false, percent: 0, charging: false },
+  });
+  await waitFor(() => expect(slot(container, 'battery').querySelector('[data-edit-chip]')).toHaveTextContent('Battery'));
+  fireEvent.click(screen.getByRole('button', { name: 'Remove Battery' }));
+  await waitFor(() => expect(setLayoutCalls()).toEqual([['apps']]));
+  // Out of edit mode the chip goes away again.
+  await act(() => emit('dock:edit', { on: false }));
+  await waitFor(() => expect(container.querySelector('[data-edit-chip]')).toBeNull());
+});
+
+test('reorder ghost and marker track the pointer under CSS zoom', async () => {
+  const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
+  const dock = container.firstElementChild as HTMLElement;
+  layOut(dock);
+  vi.spyOn(window, 'getComputedStyle').mockImplementation(
+    (el: Element) => ({ zoom: el === dock ? '1.167' : '' }) as unknown as CSSStyleDeclaration,
+  );
+  const battery = slot(container, 'battery');
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 130);
+  // 80 visual px of pointer travel is 80 / 1.167 px of translate inside the zoomed dock.
+  expect(parseFloat(battery.style.transform.replace('translateX(', ''))).toBeCloseTo(80 / 1.167, 3);
+  press(dock, 'pointermove', 260);
+  const marker = container.querySelector('[data-drop-marker]') as HTMLElement;
+  expect(parseFloat(marker.style.transform.replace('translateX(', ''))).toBeCloseTo(302 / 1.167, 3);
+});
+
+test('reorder lost capture and a right press drop the drag without a move', async () => {
+  const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
+  const dock = container.firstElementChild as HTMLElement;
+  layOut(dock);
+  const battery = slot(container, 'battery');
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 260);
+  lostCapture(dock, 1);
+  expect(battery.style.transform).toBe('');
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 260);
+  press(dock, 'pointerdown', 260, 1, 2);
+  expect(battery.style.transform).toBe('');
+  press(dock, 'pointerup', 260);
+  await settle();
+  expect(setLayoutCalls()).toEqual([]);
 });

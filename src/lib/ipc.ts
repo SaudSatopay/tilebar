@@ -88,6 +88,15 @@ export function setDockDragOffset(dy: number): Promise<void> {
   return invoke<void>('set_dock_drag_offset', { dy });
 }
 
+/**
+ * While an edge drag is past its threshold: registers plain Esc as a hotkey on the dock (it never
+ * has keyboard focus, so key events don't reach the page); Rust then emits `dock:drag-cancel`
+ * once. `false` releases it. Call `false` on every way out of a drag.
+ */
+export function setDragEscape(active: boolean): Promise<void> {
+  return invoke<void>('set_drag_escape', { active });
+}
+
 /** Current settings, for the Settings window. */
 export function getSettings(): Promise<SettingsView> {
   return invoke<SettingsView>('get_settings');
@@ -177,6 +186,7 @@ export const cmd = {
   openWidgetPicker,
   setEdge,
   setDockDragOffset,
+  setDragEscape,
   showDockMenu,
   openSettings,
   setVolume,

@@ -53,13 +53,16 @@ const EDIT_EVENT = 'dock:edit';
 /** The widget that can be neither removed nor dragged: Start, the running apps, the minimize target. */
 const FIXED_ID = 'apps';
 
+/** Edit mode's own elements in a slot (the − badge, the empty-tile chip), which aren't the tile. */
+const isEditChrome = (c: Element) => c.hasAttribute('data-edit-badge') || c.hasAttribute('data-edit-chip');
+
 /**
  * Whether the dock has tile slots and every one of them rendered nothing (a hidden battery). Edit
  * mode's remove badges are not tile content.
  */
 function noTileRendered(dock: Element): boolean {
   const slots = [...dock.children].filter((c) => c.hasAttribute('data-widget'));
-  return slots.length > 0 && slots.every((slot) => [...slot.children].every((c) => c.hasAttribute('data-edit-badge')));
+  return slots.length > 0 && slots.every((slot) => [...slot.children].every(isEditChrome));
 }
 
 /**
@@ -198,7 +201,14 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
         reorder.handlers.onPointerCancel();
         edgeDrag.handlers.onPointerCancel();
       }}
-      onContextMenu={onContextMenu}
+      onLostPointerCapture={() => {
+        reorder.handlers.onLostPointerCapture();
+        edgeDrag.handlers.onLostPointerCapture();
+      }}
+      onContextMenu={(e) => {
+        // The right press that cancelled an edge drag must not also pop the dock menu.
+        if (!edgeDrag.swallowContextMenu(e)) onContextMenu(e);
+      }}
     >
       {defs.map((def) => (
         <TileSlot
@@ -263,8 +273,25 @@ function TileSlot({
   onRemove?: () => void;
 }) {
   const popover = def.Popover !== undefined;
+  const ref = useRef<HTMLDivElement>(null);
+  // In edit mode, a tile that renders nothing (a battery on a desktop PC) gets a chip with its
+  // name, so there is still a box to carry its − badge.
+  const [empty, setEmpty] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!editing || !el) {
+      setEmpty(false);
+      return;
+    }
+    const check = () => setEmpty([...el.children].every(isEditChrome));
+    check();
+    const observer = new MutationObserver(check);
+    observer.observe(el, { childList: true });
+    return () => observer.disconnect();
+  }, [editing]);
   return (
     <div
+      ref={ref}
       className={styles.slot}
       data-widget={def.id}
       data-popover={popover && !editing ? '' : undefined}
@@ -281,6 +308,11 @@ function TileSlot({
         >
           {'−'}
         </button>
+      )}
+      {editing && empty && (
+        <span className={styles.chip} data-edit-chip="">
+          {def.name}
+        </span>
       )}
       {mockData ? (
         <def.Tile data={mockData[def.id]} />

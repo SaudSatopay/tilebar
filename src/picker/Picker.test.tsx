@@ -58,7 +58,7 @@ test('search narrows the cards', async () => {
 
 test('Add calls setLayout with the widget added on its natural side', async () => {
   render(<PickerRoot />);
-  const add = within(cardFor('Battery')).getByRole('button', { name: 'Add' });
+  const add = within(cardFor('Battery')).getByRole('button', { name: 'Add Battery' });
   await waitFor(() => expect(within(cardFor('Date, Time & Weather')).getByRole('button')).toBeDisabled());
   fireEvent.click(add);
   await waitFor(() => expect(calls.find(([n]) => n === 'set_layout')?.[1]).toEqual({ ids: addWidget(layout, 'battery', DEFAULT_LAYOUT) }));
@@ -67,7 +67,7 @@ test('Add calls setLayout with the widget added on its natural side', async () =
 
 test('a widget already in the layout shows Added, disabled', async () => {
   render(<PickerRoot />);
-  await waitFor(() => expect(within(cardFor('Date, Time & Weather')).getByRole('button', { name: 'Added' })).toBeDisabled());
-  expect(within(cardFor('Apps')).getByRole('button', { name: 'Added' })).toBeDisabled();
-  expect(within(cardFor('Battery')).getByRole('button', { name: 'Add' })).toBeEnabled();
+  await waitFor(() => expect(within(cardFor('Date, Time & Weather')).getByRole('button', { name: 'Added Date, Time & Weather' })).toBeDisabled());
+  expect(within(cardFor('Apps')).getByRole('button', { name: 'Added Apps' })).toBeDisabled();
+  expect(within(cardFor('Battery')).getByRole('button', { name: 'Add Battery' })).toBeEnabled();
 });
