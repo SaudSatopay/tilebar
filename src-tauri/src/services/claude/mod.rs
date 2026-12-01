@@ -23,11 +23,11 @@ use super::{Service, ServiceCtx};
 use crate::config::Config;
 use crate::emit::ChangeEmitter;
 use crate::shell::idle::idle_ms;
-use credentials::{CredStatus, read_credentials, renewable_in, renewal_due};
+use credentials::{CredStatus, RENEW_GRACE_MS, read_credentials, renewable_in, renewal_due};
 use oauth::{HttpTokenClient, RefreshError, RenewBackoff, TokenHttp, refresh_scoped};
 use tokens::{TokenScanner, display_model};
 use usage::{FetchResult, HttpFetcher, Limit, UsageFetcher, parse_usage, top_level_keys};
-use writeback::{WriteError, patch_credentials, write_if_unchanged};
+use writeback::{TokenSet, WriteError, patch_credentials, recover_leftovers, write_unless_superseded};
 
 const EVENT: &str = "widget:claude-usage";
 /// Time between polls while the user is active.
@@ -148,31 +148,54 @@ enum RenewResult {
     Idle,
     /// New tokens are in the file.
     Renewed,
-    /// Someone else changed the file meanwhile: nothing written, the caller re-reads it.
+    /// Someone else's refresh got there first: nothing written, the caller re-reads the file.
     Changed,
     Failed(RefreshError),
-    /// The endpoint answered but the new tokens could not be saved.
+    /// The renewal can't run safely (the file can't take the patch) or the new tokens are still
+    /// waiting to be written.
     WriteFailed,
 }
 
-const WRITE_ATTEMPTS: u32 = 3;
-const WRITE_RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// How long after expiry the dock waits (and, after a 401, how long it waits before acting on it).
+const GRACE: Duration = Duration::from_millis(RENEW_GRACE_MS as u64);
+/// New tokens that could not be written are retried this often for [`FAST_WRITE_RETRIES`] tries
+/// (about a minute), then on every tick.
+const WRITE_RETRY: Duration = Duration::from_secs(5);
+const FAST_WRITE_RETRIES: u32 = 12;
 
-/// Renewal state that outlives one poll: backoff, the last failure, and the credentials file's
-/// mtime (the "file changed" signal).
+/// Tokens the server has already issued (the old refresh token is retired) that are not in the
+/// file yet. Kept in memory, never logged, until written or superseded. No `Debug`.
+struct Pending {
+    tokens: TokenSet,
+    /// The refresh token the request used.
+    sent_refresh: String,
+    failures: u32,
+    next_try: Instant,
+}
+
+/// A 401 seen for one version of the credentials file.
+struct Unauthorized {
+    first_seen: Instant,
+    /// A renewal already ran for this episode: one per 401, not a loop.
+    acted: bool,
+}
+
+/// Renewal state that outlives one poll: backoff, the last failure, undelivered tokens, and the
+/// credentials file's mtime (the "file changed" signal).
 #[derive(Default)]
 struct Renewer {
     backoff: RenewBackoff,
     retry_at: Option<Instant>,
     last_failure: Option<RefreshError>,
     mtime: Option<SystemTime>,
-    /// The file version a 401-triggered renewal already ran for: one per version.
-    unauthorized_done_for: Option<SystemTime>,
+    pending: Option<Pending>,
+    unauthorized: Option<Unauthorized>,
 }
 
 impl Renewer {
     /// Records the file's mtime; true when it changed since the last look (so a stuck state can
     /// re-check). A change clears the backoff and any failure: there may be a new sign-in.
+    /// Undelivered tokens are kept: they are checked against the file when written.
     fn observe(&mut self, mtime: Option<SystemTime>) -> bool {
         if mtime == self.mtime {
             return false;
@@ -182,7 +205,28 @@ impl Renewer {
         self.backoff.file_changed();
         self.retry_at = None;
         self.last_failure = None;
+        self.unauthorized = None;
         !first_look
+    }
+
+    /// A failed renewal's backoff has run out (and it isn't the dead-refresh-token case).
+    fn retry_due(&self, now: Instant) -> bool {
+        !self.backoff.is_blocked()
+            && self.pending.is_none()
+            && matches!(self.last_failure, Some(e) if e != RefreshError::InvalidGrant)
+            && self.retry_at.is_some_and(|t| now >= t)
+    }
+
+    fn pending_due(&self, now: Instant) -> bool {
+        self.pending.as_ref().is_some_and(|p| now >= p.next_try)
+    }
+
+    /// How long the poll loop may sleep: short while tokens wait to be written.
+    fn wait_hint(&self) -> Duration {
+        match &self.pending {
+            Some(p) if p.failures < FAST_WRITE_RETRIES => WRITE_RETRY,
+            _ => TICK,
+        }
     }
 
     /// One renewal attempt against `text` (the file's current content). `force`: a 401 asked for
@@ -196,10 +240,22 @@ impl Renewer {
         http: &dyn TokenHttp,
         force: bool,
     ) -> RenewResult {
+        if self.pending.is_some() {
+            return self.flush_pending(path, now);
+        }
         let due = if force { renewable_in(text) } else { renewal_due(text, now_ms) };
         let Some(r) = due else { return RenewResult::Idle };
         if self.backoff.is_blocked() || self.retry_at.is_some_and(|t| now < t) {
             return RenewResult::Idle;
+        }
+        // Dry run, before the request: if the new tokens couldn't be written, don't spend the
+        // refresh token at all.
+        let probe = TokenSet { access_token: "x".into(), refresh_token: Some("x".into()), expires_at_ms: 0 };
+        let read_only = std::fs::metadata(path).map(|m| m.permissions().readonly()).unwrap_or(false);
+        if read_only || patch_credentials(text, &probe).is_err() {
+            tracing::warn!("claude sign-in renewal skipped: the credentials file can't take the update");
+            self.last_failure = Some(RefreshError::Unparseable);
+            return RenewResult::WriteFailed;
         }
         let tokens = match refresh_scoped(http, &r.refresh_token, r.scope.as_deref(), now_ms) {
             Ok(t) => t,
@@ -210,39 +266,36 @@ impl Renewer {
                 return RenewResult::Failed(e);
             }
         };
-        let Ok(patched) = patch_credentials(text, &tokens) else {
-            tracing::warn!("claude sign-in renewal: the credentials file has an unexpected shape");
-            self.fail_write(now);
-            return RenewResult::WriteFailed;
-        };
-        for attempt in 1..=WRITE_ATTEMPTS {
-            match write_if_unchanged(path, text.as_bytes(), &patched) {
-                Ok(()) => {
-                    self.backoff.succeeded();
-                    self.retry_at = None;
-                    self.last_failure = None;
-                    self.mtime = file_mtime(path);
-                    return RenewResult::Renewed;
-                }
-                Err(WriteError::Changed) => {
-                    tracing::info!("claude sign-in renewal: the file changed meanwhile, using the newer one");
-                    return RenewResult::Changed;
-                }
-                Err(e) => {
-                    tracing::warn!("claude sign-in renewal: {e} (attempt {attempt})");
-                    if attempt < WRITE_ATTEMPTS {
-                        std::thread::sleep(WRITE_RETRY_PAUSE);
-                    }
-                }
-            }
-        }
-        self.fail_write(now);
-        RenewResult::WriteFailed
+        self.pending = Some(Pending { tokens, sent_refresh: r.refresh_token, failures: 0, next_try: now });
+        self.flush_pending(path, now)
     }
 
-    fn fail_write(&mut self, now: Instant) {
-        self.retry_at = self.backoff.next_attempt(now, RefreshError::Network);
-        self.last_failure = Some(RefreshError::Network);
+    /// Tries to write the waiting tokens. They stay in memory until written or until the file holds
+    /// a different refresh token (someone else's refresh won).
+    fn flush_pending(&mut self, path: &Path, now: Instant) -> RenewResult {
+        let Some(p) = self.pending.as_mut() else { return RenewResult::Idle };
+        match write_unless_superseded(path, &p.sent_refresh, &p.tokens) {
+            Ok(()) => {
+                self.pending = None;
+                self.backoff.succeeded();
+                self.retry_at = None;
+                self.last_failure = None;
+                self.mtime = file_mtime(path);
+                RenewResult::Renewed
+            }
+            Err(WriteError::Superseded) => {
+                tracing::info!("claude sign-in renewal: the file holds a newer sign-in, using that");
+                self.pending = None;
+                RenewResult::Changed
+            }
+            Err(e) => {
+                p.failures += 1;
+                p.next_try = now + if p.failures < FAST_WRITE_RETRIES { WRITE_RETRY } else { Duration::ZERO };
+                tracing::warn!("claude sign-in renewal: new tokens not written yet: {e}");
+                self.last_failure = Some(RefreshError::Network);
+                RenewResult::WriteFailed
+            }
+        }
     }
 }
 
@@ -250,9 +303,11 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// One poll with renewal (spec 5.9). Reads the credentials file, renews an expired or soon
-/// expiring sign-in when `auto_renew` is on and a refresh token is there, then polls. A 401 from
-/// the usage endpoint renews once per file version and retries the request once.
+/// One poll with renewal (spec 5.9). Reads the credentials file and, when `auto_renew` is on and
+/// the token expired at least 2 minutes ago with a refresh token present, renews it; then polls.
+/// A 401 from the usage endpoint is given the same 2 minutes, then renews once and retries the
+/// request once. Tokens the server already issued are written even if `auto_renew` was switched
+/// off meanwhile.
 #[allow(clippy::too_many_arguments)]
 fn poll_cycle(
     path: Option<&Path>,
@@ -265,8 +320,11 @@ fn poll_cycle(
     prev: &ClaudeUsage,
 ) -> ClaudeUsage {
     let Some(path) = path else { return poll_once(None, now_ms, fetcher, prev) };
-    let mut text = std::fs::read_to_string(path).ok();
     st.observe(file_mtime(path));
+    if st.pending.is_some() {
+        st.flush_pending(path, now);
+    }
+    let mut text = std::fs::read_to_string(path).ok();
 
     if auto_renew
         && let Some(t) = text.as_deref()
@@ -276,14 +334,18 @@ fn poll_cycle(
     }
 
     let (mut result, unauthorized) = poll_inner(text.as_deref(), now_ms, fetcher, prev);
-    if unauthorized && auto_renew && st.unauthorized_done_for != st.mtime.or(Some(SystemTime::UNIX_EPOCH)) {
-        st.unauthorized_done_for = st.mtime.or(Some(SystemTime::UNIX_EPOCH));
-        if let Some(t) = text.as_deref()
-            && matches!(st.renew(path, t, now_ms, now, http, true), RenewResult::Renewed | RenewResult::Changed)
-        {
-            st.unauthorized_done_for = st.mtime.or(Some(SystemTime::UNIX_EPOCH));
-            text = std::fs::read_to_string(path).ok();
-            result = poll_inner(text.as_deref(), now_ms, fetcher, prev).0;
+    if !unauthorized {
+        st.unauthorized = None;
+    } else if auto_renew {
+        let u = st.unauthorized.get_or_insert(Unauthorized { first_seen: now, acted: false });
+        if !u.acted && now.duration_since(u.first_seen) >= GRACE {
+            u.acted = true;
+            if let Some(t) = text.as_deref()
+                && matches!(st.renew(path, t, now_ms, now, http, true), RenewResult::Renewed | RenewResult::Changed)
+            {
+                text = std::fs::read_to_string(path).ok();
+                result = poll_inner(text.as_deref(), now_ms, fetcher, prev).0;
+            }
         }
     }
 
@@ -396,6 +458,10 @@ fn poll_loop(
     http: &dyn TokenHttp,
 ) {
     let creds_path = credentials::credentials_path();
+    if let Some(p) = creds_path.as_deref() {
+        // A crash mid-write may have left a temp file holding the only good copy (or tokens).
+        recover_leftovers(p);
+    }
     let mut renewer = Renewer::default();
     let mut last_poll: Option<Instant> = None;
     // The last poll that came back `Ok`, for the refresh debounce.
@@ -409,9 +475,18 @@ fn poll_loop(
             shared.state.lock().unwrap_or_else(PoisonError::into_inner).status,
             ClaudeStatus::Ok | ClaudeStatus::Error
         );
-        forced |= changed && stuck;
-        let due = last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL);
         let active = !ctx.paused.load(Ordering::Relaxed) && idle_ms() <= IDLE_LIMIT_MS;
+        let now = Instant::now();
+        // Tokens the server already issued are written first, active or not.
+        if renewer.pending_due(now)
+            && let Some(p) = creds_path.as_deref()
+            && matches!(renewer.flush_pending(p, now), RenewResult::Renewed | RenewResult::Changed)
+        {
+            forced = true;
+        }
+        // A failed renewal retries on its own 1 / 5 / 30 minute clock, checked on this tick.
+        forced |= (changed && stuck) || (renewer.retry_due(now) && active);
+        let due = last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL);
         if forced || (due && active) {
             let started = Instant::now();
             last_poll = Some(started);
@@ -441,7 +516,7 @@ fn poll_loop(
             }
         }
         forced = false;
-        match rx.recv_timeout(TICK) {
+        match rx.recv_timeout(renewer.wait_hint()) {
             Ok(Msg::Refresh(reason)) => {
                 forced = refresh_due(reason, last_ok.map(|t| t.elapsed()), last_poll.map(|t| t.elapsed()));
                 if !forced {
@@ -671,6 +746,9 @@ mod tests {
     }
 
     const NOW_MS: i64 = 1_800_000_000_000;
+    const MIN: i64 = 60_000;
+    /// Expired three minutes ago: past the two-minute grace.
+    const EXPIRED: i64 = NOW_MS - 3 * MIN;
 
     fn creds(access: &str, refresh: Option<&str>, expires_at: i64) -> String {
         let r = refresh.map(|r| format!(r#""refreshToken":"{r}","#)).unwrap_or_default();
@@ -683,17 +761,21 @@ mod tests {
         poll_cycle(Some(path), NOW_MS, Instant::now(), fetcher, http, auto, st, &good())
     }
 
+    fn read_json(p: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
     #[test]
     fn renews_when_expired_and_writes_back() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS - 1000)).unwrap();
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
         let (http, fetcher) = (FakeHttp::new(renewed), TokenFetcher::new("NEW-A"));
         let r = cycle(&p, &fetcher, &http, true, &mut Renewer::default());
         assert_eq!(r.status, ClaudeStatus::Ok);
         assert_eq!(http.calls(), 1);
         assert_eq!(*fetcher.seen.lock().unwrap(), vec!["NEW-A"]);
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let v = read_json(&p);
         assert_eq!(v["claudeAiOauth"]["accessToken"], "NEW-A");
         assert_eq!(v["claudeAiOauth"]["refreshToken"], "NEW-R");
         assert_eq!(v["claudeAiOauth"]["expiresAt"], NOW_MS + 3_600_000);
@@ -701,36 +783,141 @@ mod tests {
     }
 
     #[test]
-    fn renews_5_minutes_early() {
+    fn waits_2_minutes_after_expiry() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        let fetcher = TokenFetcher::new("NEW-A");
-        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS + 4 * 60_000)).unwrap();
-        let http = FakeHttp::new(renewed);
-        assert_eq!(cycle(&p, &fetcher, &http, true, &mut Renewer::default()).status, ClaudeStatus::Ok);
-        assert_eq!(http.calls(), 1, "4 minutes left renews");
+        for (expired_for, renews) in [(0, false), (MIN, false), (2 * MIN - 1, false), (2 * MIN, true), (10 * MIN, true)] {
+            std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS - expired_for)).unwrap();
+            let http = FakeHttp::new(renewed);
+            cycle(&p, &TokenFetcher::new("NEW-A"), &http, true, &mut Renewer::default());
+            assert_eq!(http.calls(), usize::from(renews), "expired {expired_for} ms ago");
+        }
+    }
 
-        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS + 6 * 60_000)).unwrap();
-        let http = FakeHttp::new(unreachable_http);
-        let fetcher = TokenFetcher::new("OLD-A");
-        assert_eq!(cycle(&p, &fetcher, &http, true, &mut Renewer::default()).status, ClaudeStatus::Ok);
-        assert_eq!(http.calls(), 0, "6 minutes left does not");
+    #[test]
+    fn does_not_renew_before_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        for left in [1, 4 * MIN, 6 * MIN, 60 * MIN] {
+            std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS + left)).unwrap();
+            let http = FakeHttp::new(unreachable_http);
+            let r = cycle(&p, &TokenFetcher::new("OLD-A"), &http, true, &mut Renewer::default());
+            assert_eq!(r.status, ClaudeStatus::Ok, "{left} ms left");
+            assert_eq!(http.calls(), 0);
+        }
     }
 
     #[test]
     fn concurrent_change_aborts_and_uses_new_file() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS - 1000)).unwrap();
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
         let theirs = creds("CLI-A", Some("CLI-R"), NOW_MS + 3_600_000);
         let (pp, tt) = (p.clone(), theirs.clone());
         let mut http = FakeHttp::new(renewed);
         http.before = Some(Box::new(move || std::fs::write(&pp, &tt).unwrap()));
         let fetcher = TokenFetcher::new("CLI-A");
-        let r = cycle(&p, &fetcher, &http, true, &mut Renewer::default());
+        let mut st = Renewer::default();
+        let r = cycle(&p, &fetcher, &http, true, &mut st);
         assert_eq!(r.status, ClaudeStatus::Ok);
         assert_eq!(std::fs::read_to_string(&p).unwrap(), theirs, "the dock never overwrote the newer file");
         assert_eq!(*fetcher.seen.lock().unwrap(), vec!["CLI-A"]);
+        assert!(st.pending.is_none(), "our tokens are dropped only because theirs superseded them");
+    }
+
+    #[test]
+    fn claude_code_blanking_the_file_meanwhile_does_not_lose_our_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
+        let pp = p.clone();
+        let mut http = FakeHttp::new(renewed);
+        http.before = Some(Box::new(move || std::fs::write(&pp, creds("", Some(""), 0)).unwrap()));
+        let r = cycle(&p, &TokenFetcher::new("NEW-A"), &http, true, &mut Renewer::default());
+        assert_eq!(r.status, ClaudeStatus::Ok);
+        assert_eq!(read_json(&p)["claudeAiOauth"]["refreshToken"], "NEW-R");
+    }
+
+    #[test]
+    fn patch_checked_before_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        // No expiresAt: valid for polling, but the update can't be applied. A 401 would renew it.
+        std::fs::write(&p, r#"{"claudeAiOauth":{"accessToken":"A","refreshToken":"R"}}"#).unwrap();
+        let http = FakeHttp::new(unreachable_http);
+        let mut st = Renewer::default();
+        let t0 = Instant::now();
+        let fetcher = TokenFetcher::new("never");
+        for secs in [0, 130] {
+            poll_cycle(Some(&p), NOW_MS, t0 + Duration::from_secs(secs), &fetcher, &http, true, &mut st, &good());
+        }
+        assert_eq!(http.calls(), 0, "the refresh token is not spent when the result couldn't be saved");
+        let r = poll_cycle(Some(&p), NOW_MS, t0 + Duration::from_secs(131), &fetcher, &http, true, &mut st, &good());
+        assert_eq!(r.status, ClaudeStatus::RenewFailed);
+    }
+
+    #[test]
+    fn failed_write_keeps_tokens_and_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        let original = creds("OLD-A", Some("OLD-R"), EXPIRED);
+        std::fs::write(&p, &original).unwrap();
+        // A directory on the temp name makes every write fail until it is removed.
+        let squat = dir.path().join(".credentials.json.tilebar-tmp");
+        std::fs::create_dir(&squat).unwrap();
+        let http = FakeHttp::new(renewed);
+        let fetcher = TokenFetcher::new("NEW-A");
+        let mut st = Renewer::default();
+        let t0 = Instant::now();
+        let r = poll_cycle(Some(&p), NOW_MS, t0, &fetcher, &http, true, &mut st, &good());
+        assert_eq!(r.status, ClaudeStatus::RenewFailed);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original, "the original is untouched");
+        assert!(st.pending.is_some(), "the new tokens are kept");
+        assert_eq!(st.wait_hint(), Duration::from_secs(5));
+        // Not due yet: no write attempt, and never a second refresh while tokens wait.
+        assert!(!st.pending_due(t0 + Duration::from_secs(4)));
+        // The obstacle goes away; the 5 s retry writes them.
+        std::fs::remove_dir(&squat).unwrap();
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(st.pending_due(t1));
+        assert_eq!(st.flush_pending(&p, t1), RenewResult::Renewed);
+        assert!(st.pending.is_none());
+        assert_eq!(read_json(&p)["claudeAiOauth"]["refreshToken"], "NEW-R");
+        assert_eq!(http.calls(), 1, "one refresh only");
+    }
+
+    #[test]
+    fn failed_write_slows_to_the_tick_after_a_minute_and_stops_when_superseded() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
+        std::fs::create_dir(dir.path().join(".credentials.json.tilebar-tmp")).unwrap();
+        let mut st = Renewer::default();
+        let t0 = Instant::now();
+        poll_cycle(Some(&p), NOW_MS, t0, &TokenFetcher::new("x"), &FakeHttp::new(renewed), true, &mut st, &good());
+        for i in 1..=FAST_WRITE_RETRIES + 1 {
+            st.flush_pending(&p, t0 + Duration::from_secs(5 * u64::from(i)));
+        }
+        assert_eq!(st.wait_hint(), TICK, "after a minute of 5 s retries it falls back to the tick");
+        assert!(st.pending_due(t0 + Duration::from_secs(66)), "due again on the very next tick");
+        // Claude Code signs in again meanwhile: a different refresh token wins.
+        std::fs::write(&p, creds("CLI-A", Some("CLI-R"), NOW_MS + 60 * MIN)).unwrap();
+        assert_eq!(st.flush_pending(&p, t0 + Duration::from_secs(90)), RenewResult::Changed);
+        assert!(st.pending.is_none());
+        assert_eq!(read_json(&p)["claudeAiOauth"]["refreshToken"], "CLI-R");
+    }
+
+    #[test]
+    fn unparseable_expires_in_writes_expired_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
+        let http = FakeHttp::new(|| HttpReply::Status(200, r#"{"access_token":"NEW-A","refresh_token":"NEW-R","expires_in":"soon"}"#.into()));
+        cycle(&p, &TokenFetcher::new("x"), &http, true, &mut Renewer::default());
+        let v = read_json(&p);
+        assert_eq!(v["claudeAiOauth"]["refreshToken"], "NEW-R");
+        assert_eq!(v["claudeAiOauth"]["accessToken"], "NEW-A");
+        assert_eq!(v["claudeAiOauth"]["expiresAt"], NOW_MS, "expired now: the next cycle renews with NEW-R");
     }
 
     #[test]
@@ -738,18 +925,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
         // Not expired by the clock, but the server says 401.
-        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS + 3_600_000)).unwrap();
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS + 60 * MIN)).unwrap();
         let http = FakeHttp::new(renewed);
         let fetcher = TokenFetcher::new("NEW-A");
         let mut st = Renewer::default();
-        assert_eq!(cycle(&p, &fetcher, &http, true, &mut st).status, ClaudeStatus::Ok);
+        let t0 = Instant::now();
+        let at = |st: &mut Renewer, f: &TokenFetcher, secs: u64| {
+            poll_cycle(Some(&p), NOW_MS, t0 + Duration::from_secs(secs), f, &http, true, st, &good())
+        };
+        // The first 401 starts the 2-minute grace (Claude Code gets to fix it first).
+        assert_eq!(at(&mut st, &fetcher, 0).status, ClaudeStatus::Expired);
+        assert_eq!(at(&mut st, &fetcher, 119).status, ClaudeStatus::Expired);
+        assert_eq!(http.calls(), 0);
+        // After the grace: one renewal and one retry with the new token.
+        assert_eq!(at(&mut st, &fetcher, 121).status, ClaudeStatus::Ok);
         assert_eq!(http.calls(), 1);
-        assert_eq!(*fetcher.seen.lock().unwrap(), vec!["OLD-A", "NEW-A"], "one retry with the new token");
-
-        // The new token is rejected too (server side problem): no second renewal for this file.
-        let fetcher = TokenFetcher::new("never");
-        let r = cycle(&p, &fetcher, &http, true, &mut st);
-        assert_eq!(r.status, ClaudeStatus::Expired);
+        assert_eq!(*fetcher.seen.lock().unwrap(), vec!["OLD-A", "OLD-A", "OLD-A", "NEW-A"]);
+        // The new token is rejected too: no second renewal for this file.
+        let never = TokenFetcher::new("never");
+        for secs in [500, 900] {
+            assert_eq!(at(&mut st, &never, secs).status, ClaudeStatus::Expired);
+        }
         assert_eq!(http.calls(), 1);
     }
 
@@ -757,7 +953,7 @@ mod tests {
     fn failed_renewal_shows_renew_failed_and_waits_out_the_backoff() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS - 1000)).unwrap();
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
         let http = FakeHttp::new(|| HttpReply::Network);
         let fetcher = TokenFetcher::new("x");
         let mut st = Renewer::default();
@@ -773,16 +969,30 @@ mod tests {
     }
 
     #[test]
+    fn retry_is_due_on_the_tick_when_the_backoff_runs_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
+        let mut st = Renewer::default();
+        let t0 = Instant::now();
+        assert!(!st.retry_due(t0));
+        poll_cycle(Some(&p), NOW_MS, t0, &TokenFetcher::new("x"), &FakeHttp::new(|| HttpReply::Network), true, &mut st, &good());
+        assert!(!st.retry_due(t0 + Duration::from_secs(59)));
+        assert!(st.retry_due(t0 + Duration::from_secs(60)), "1 minute, on a 30 s tick, not the 5 minute poll");
+    }
+
+    #[test]
     fn invalid_grant_stops_until_file_changes() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS - 1000)).unwrap();
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
         let http = FakeHttp::new(invalid_grant);
         let fetcher = TokenFetcher::new("x");
         let mut st = Renewer::default();
         assert_eq!(cycle(&p, &fetcher, &http, true, &mut st).status, ClaudeStatus::SignInAgain);
         assert_eq!(cycle(&p, &fetcher, &http, true, &mut st).status, ClaudeStatus::SignInAgain);
         assert_eq!(http.calls(), 1, "no second attempt");
+        assert!(!st.retry_due(Instant::now() + Duration::from_secs(7200)));
         // The file changes on disk (a new sign-in, or Claude Code's own refresh): try again.
         assert!(st.observe(Some(SystemTime::now() + Duration::from_secs(5))));
         assert_eq!(cycle(&p, &fetcher, &http, true, &mut st).status, ClaudeStatus::SignInAgain);
@@ -803,11 +1013,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
         let http = FakeHttp::new(unreachable_http);
-        // Expired, and a 401 on a not-yet-expired token: neither renews.
-        for creds_text in [creds("A", Some("R"), NOW_MS - 1000), creds("A", Some("R"), NOW_MS + 3_600_000)] {
+        let t0 = Instant::now();
+        // Expired, and a 401 on a not-yet-expired token (long after the grace): neither renews.
+        for creds_text in [creds("A", Some("R"), EXPIRED), creds("A", Some("R"), NOW_MS + 60 * MIN)] {
             std::fs::write(&p, creds_text).unwrap();
-            let r = cycle(&p, &TokenFetcher::new("never"), &http, false, &mut Renewer::default());
-            assert_eq!(r.status, ClaudeStatus::Expired);
+            let mut st = Renewer::default();
+            for secs in [0, 600] {
+                let r = poll_cycle(Some(&p), NOW_MS, t0 + Duration::from_secs(secs), &TokenFetcher::new("never"), &http, false, &mut st, &good());
+                assert_eq!(r.status, ClaudeStatus::Expired);
+            }
         }
         assert_eq!(http.calls(), 0);
     }
@@ -816,7 +1030,7 @@ mod tests {
     fn no_refresh_token_keeps_open_claude_code_message() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, creds("A", None, NOW_MS - 1000)).unwrap();
+        std::fs::write(&p, creds("A", None, EXPIRED)).unwrap();
         let http = FakeHttp::new(unreachable_http);
         let r = cycle(&p, &TokenFetcher::new("x"), &http, true, &mut Renewer::default());
         assert_eq!(r.status, ClaudeStatus::Expired);

@@ -64,6 +64,7 @@ impl fmt::Display for RefreshError {
 impl std::error::Error for RefreshError {}
 
 /// Renews with the refresh-token grant, as Claude Code does (see the module comment).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn refresh(http: &dyn TokenHttp, refresh_token: &str, now_ms: i64) -> Result<TokenSet, RefreshError> {
     refresh_scoped(http, refresh_token, None, now_ms)
 }
@@ -98,13 +99,15 @@ pub fn refresh_scoped(
 fn parse_tokens(text: &str, now_ms: i64) -> Result<TokenSet, RefreshError> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|_| RefreshError::Unparseable)?;
     let access_token = v["access_token"].as_str().filter(|t| !t.is_empty()).ok_or(RefreshError::Unparseable)?;
-    let expires_in = v["expires_in"].as_i64().filter(|n| *n > 0).ok_or(RefreshError::Unparseable)?;
     let refresh_token = v["refresh_token"].as_str().filter(|t| !t.is_empty()).map(str::to_string);
-    Ok(TokenSet {
-        access_token: access_token.to_string(),
-        refresh_token,
-        expires_at_ms: now_ms.saturating_add(expires_in.saturating_mul(1000)),
-    })
+    // The server has already rotated the refresh token, so a reply with tokens is never thrown
+    // away over its expiry: without a usable `expires_in` the token is written as expired now, and
+    // the next cycle renews again with the new refresh token.
+    let expires_at_ms = match v["expires_in"].as_i64().filter(|n| *n > 0) {
+        Some(secs) => now_ms.saturating_add(secs.saturating_mul(1000)),
+        None => now_ms,
+    };
+    Ok(TokenSet { access_token: access_token.to_string(), refresh_token, expires_at_ms })
 }
 
 /// The real endpoint.
@@ -112,7 +115,12 @@ pub struct HttpTokenClient;
 
 impl TokenHttp for HttpTokenClient {
     fn post_json(&self, url: &str, body: &str) -> HttpReply {
-        let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(15)).build() else {
+        // No redirects: the refresh token must only ever go to the token endpoint.
+        let Ok(client) = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+        else {
             return HttpReply::Network;
         };
         let resp = client
@@ -148,6 +156,7 @@ pub struct RenewBackoff {
 const DELAYS: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(300), Duration::from_secs(1800)];
 
 impl RenewBackoff {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new() -> Self {
         Self::default()
     }
@@ -156,6 +165,8 @@ impl RenewBackoff {
     pub fn next_attempt(&mut self, now: Instant, last_error: RefreshError) -> Option<Instant> {
         if last_error == RefreshError::InvalidGrant {
             self.blocked = true;
+        }
+        if self.blocked {
             return None;
         }
         let delay = DELAYS[(self.failures as usize).min(DELAYS.len() - 1)];
@@ -237,6 +248,22 @@ mod tests {
     }
 
     #[test]
+    fn unparseable_expires_in_is_written_as_expired_now() {
+        let replies: [fn() -> HttpReply; 3] = [
+            || HttpReply::Status(200, r#"{"access_token":"A","refresh_token":"R"}"#.into()),
+            || HttpReply::Status(200, r#"{"access_token":"A","refresh_token":"R","expires_in":"soon"}"#.into()),
+            || HttpReply::Status(200, r#"{"access_token":"A","refresh_token":"R","expires_in":-5}"#.into()),
+        ];
+        for reply in replies {
+            let t = refresh(&Fake::new(reply), "old", 777).unwrap();
+            assert_eq!((t.access_token.as_str(), t.refresh_token.as_deref(), t.expires_at_ms), ("A", Some("R"), 777));
+        }
+        // No access token at all is still unusable.
+        let f = Fake::new(|| HttpReply::Status(200, r#"{"refresh_token":"R","expires_in":5}"#.into()));
+        assert_eq!(refresh(&f, "old", 0).err(), Some(RefreshError::Unparseable));
+    }
+
+    #[test]
     fn a_reply_without_a_new_refresh_token_keeps_none() {
         let f = Fake::new(|| HttpReply::Status(200, r#"{"access_token":"A","expires_in":10}"#.into()));
         assert!(refresh(&f, "r", 0).unwrap().refresh_token.is_none());
@@ -261,6 +288,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(b.next_attempt(t0, RefreshError::InvalidGrant), None);
         assert!(b.is_blocked());
+        assert_eq!(b.next_attempt(t0, RefreshError::Network), None, "still blocked for other errors");
         b.file_changed();
         assert!(!b.is_blocked());
         assert_eq!(b.next_attempt(t0, RefreshError::Network), Some(t0 + Duration::from_secs(60)));

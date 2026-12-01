@@ -1,8 +1,9 @@
 //! Writing a renewed sign-in back to Claude Code's credentials file.
 //!
-//! Two promises (spec 5.9, 6): only the three renewed values change, byte for byte everything else
-//! stays; and the file is replaced atomically, never overwritten when someone else changed it
-//! since we read it. Nothing here ever puts token text in an error or a log.
+//! Promises (spec 5.9, 6): only the three renewed values change, byte for byte everything else
+//! stays; the file is replaced atomically; a newer successful refresh by someone else (a different,
+//! non-empty refresh token in the file) is never overwritten; and the original is never lost, not
+//! even when the replace fails half-way. Nothing here puts token text in an error or a log.
 
 use std::fmt;
 use std::io::Write;
@@ -41,8 +42,11 @@ impl std::error::Error for PatchError {}
 
 #[derive(Debug)]
 pub enum WriteError {
-    /// The file's bytes differ from what the renewal was based on: someone else changed it.
-    Changed,
+    /// The file now holds a different, non-empty refresh token than the one we sent: someone
+    /// else's refresh succeeded, so theirs wins.
+    Superseded,
+    /// The patch no longer applies to the file as it is now.
+    Patch(PatchError),
     /// An I/O step failed; carries the step and the OS error text, never file content.
     Io(String),
 }
@@ -50,7 +54,8 @@ pub enum WriteError {
 impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WriteError::Changed => f.write_str("credentials file changed since it was read"),
+            WriteError::Superseded => f.write_str("credentials file holds a newer sign-in"),
+            WriteError::Patch(e) => write!(f, "credentials file can't be patched: {e}"),
             WriteError::Io(s) => write!(f, "credentials write failed: {s}"),
         }
     }
@@ -200,11 +205,15 @@ impl<'a> Scan<'a> {
 /// Replaces `claudeAiOauth.accessToken`, `.refreshToken` (when `t` has one) and `.expiresAt` in
 /// the original text, leaving every other byte as it was. Fails rather than guesses.
 pub fn patch_credentials(original: &str, t: &TokenSet) -> Result<String, PatchError> {
+    // A hand-edited file with a repeated key would be read by JSON.parse and serde_json from the
+    // last copy, but this scanner edits the first: refuse rather than edit a shadowed copy.
+    let mut dup = false;
     let mut oauth: Option<Span> = None;
     let mut s = Scan { b: original.as_bytes(), i: 0 };
     s.members(|k, v| {
-        if k == b"claudeAiOauth" && oauth.is_none() {
-            oauth = Some(v);
+        if k == b"claudeAiOauth" {
+            dup |= oauth.is_some();
+            oauth.get_or_insert(v);
         }
     })?;
     let oauth = oauth.ok_or(PatchError::NoOauthSection)?;
@@ -214,12 +223,19 @@ pub fn patch_credentials(original: &str, t: &TokenSet) -> Result<String, PatchEr
 
     let (mut access, mut refresh, mut expires) = (None, None, None);
     let mut s = Scan { b: original.as_bytes(), i: oauth.start };
-    s.members(|k, v| match k {
-        b"accessToken" if access.is_none() => access = Some(v),
-        b"refreshToken" if refresh.is_none() => refresh = Some(v),
-        b"expiresAt" if expires.is_none() => expires = Some(v),
-        _ => {}
+    s.members(|k, v| {
+        let slot = match k {
+            b"accessToken" => &mut access,
+            b"refreshToken" => &mut refresh,
+            b"expiresAt" => &mut expires,
+            _ => return,
+        };
+        dup |= slot.is_some();
+        slot.get_or_insert(v);
     })?;
+    if dup {
+        return Err(PatchError::Malformed);
+    }
 
     let mut edits: Vec<(Span, String)> = vec![
         (access.ok_or(PatchError::MissingField("accessToken"))?, json_string(&t.access_token)),
@@ -234,8 +250,15 @@ pub fn patch_credentials(original: &str, t: &TokenSet) -> Result<String, PatchEr
     for (sp, text) in edits {
         out.replace_range(sp, &text);
     }
-    // The result must still be JSON; if our edit broke it, refuse.
-    serde_json::from_str::<serde_json::Value>(&out).map_err(|_| PatchError::Malformed)?;
+    // The result must parse and read back as exactly what we meant to write.
+    let v: serde_json::Value = serde_json::from_str(&out).map_err(|_| PatchError::Malformed)?;
+    let o = &v["claudeAiOauth"];
+    let ok = o["accessToken"].as_str() == Some(t.access_token.as_str())
+        && o["expiresAt"].as_i64() == Some(t.expires_at_ms)
+        && t.refresh_token.as_deref().is_none_or(|r| o["refreshToken"].as_str() == Some(r));
+    if !ok {
+        return Err(PatchError::Malformed);
+    }
     Ok(out)
 }
 
@@ -243,31 +266,67 @@ fn json_string(s: &str) -> String {
     serde_json::to_string(s).expect("a string always serializes")
 }
 
-// ---- atomic write -------------------------------------------------------------------------
+// ---- safe write ---------------------------------------------------------------------------
 
-fn temp_path(path: &Path) -> PathBuf {
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(".tilebar-tmp");
+    name.push(suffix);
     path.with_file_name(name)
 }
 
-/// Replaces `path` with `new_text` only if its current bytes still equal `based_on`.
+fn temp_path(path: &Path) -> PathBuf {
+    sibling(path, ".tilebar-tmp")
+}
+
+/// Where `ReplaceFileW` parks the old file while swapping. It holds old tokens: removed once the
+/// swap is done.
+fn backup_path(path: &Path) -> PathBuf {
+    sibling(path, ".tilebar-bak")
+}
+
+/// The file's `claudeAiOauth.refreshToken`, when there is a non-empty one.
+fn current_refresh_token(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v["claudeAiOauth"]["refreshToken"].as_str().filter(|r| !r.is_empty()).map(str::to_string)
+}
+
+/// Writes `t` into the credentials file unless someone else's refresh got there first.
 ///
-/// Writes a temp file beside it, flushes, then swaps it in atomically (`ReplaceFileW`, which keeps
-/// the old file's ACL, falling back to `MoveFileExW`). The temp file is removed on any error.
-/// A last-instant change between the re-read and the swap can't be excluded by any API; the
-/// window is a few milliseconds.
-pub fn write_if_unchanged(path: &Path, based_on: &[u8], new_text: &str) -> Result<(), WriteError> {
-    let current = std::fs::read(path).map_err(|e| WriteError::Io(format!("re-read: {}", e.kind())))?;
-    if current != based_on {
-        return Err(WriteError::Changed);
-    }
+/// Re-reads the file; if its refresh token is a different, non-empty value than `sent_refresh_token`
+/// (the one the request used), returns [`WriteError::Superseded`] and touches nothing. Otherwise
+/// (same token, or blanked by Claude Code losing a race) patches the file *as just re-read*, so
+/// unrelated changes made meanwhile are kept, writes a temp file beside it, flushes, re-reads once
+/// more (starting over if the file moved during the flush) and swaps it in. A file that already
+/// holds `t`'s refresh token counts as written.
+pub fn write_unless_superseded(path: &Path, sent_refresh_token: &str, t: &TokenSet) -> Result<(), WriteError> {
+    let io = |step: &str, e: std::io::Error| WriteError::Io(format!("{step}: {}", e.kind()));
+    apply_cleanup(path);
     let tmp = temp_path(path);
-    let result = write_temp(&tmp, new_text).and_then(|()| replace(path, &tmp));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    for _ in 0..3 {
+        let cur = std::fs::read(path).map_err(|e| io("re-read", e))?;
+        let text = String::from_utf8(cur.clone()).map_err(|_| WriteError::Patch(PatchError::Malformed))?;
+        if let Some(theirs) = current_refresh_token(&text) {
+            if t.refresh_token.as_deref() == Some(theirs.as_str()) {
+                return Ok(());
+            }
+            if theirs != sent_refresh_token {
+                return Err(WriteError::Superseded);
+            }
+        }
+        let patched = patch_credentials(&text, t).map_err(WriteError::Patch)?;
+        if let Err(e) = write_temp(&tmp, &patched) {
+            apply_cleanup(path);
+            return Err(e);
+        }
+        if std::fs::read(path).ok().as_deref() != Some(cur.as_slice()) {
+            apply_cleanup(path);
+            continue;
+        }
+        let r = replace(path, &tmp);
+        apply_cleanup(path);
+        return r;
     }
-    result
+    Err(WriteError::Io("the file kept changing".into()))
 }
 
 fn write_temp(tmp: &Path, text: &str) -> Result<(), WriteError> {
@@ -277,6 +336,71 @@ fn write_temp(tmp: &Path, text: &str) -> Result<(), WriteError> {
     f.sync_all().map_err(|e| io("flush temp", e))
 }
 
+/// What to do about the temp and backup files, given what exists.
+#[derive(Debug, PartialEq, Eq)]
+enum Cleanup {
+    /// The credentials file is there: the temp and backup are leftovers.
+    DeleteLeftovers,
+    /// The credentials file is gone and the temp (complete, flushed) may be the only copy: move it in.
+    RestoreTemp,
+    /// Gone, and only the backup (the old file) survives: move it back.
+    RestoreBackup,
+    Nothing,
+}
+
+/// The temp file is deleted only when the credentials file itself exists.
+fn cleanup_plan(original_exists: bool, backup_exists: bool, temp_exists: bool) -> Cleanup {
+    match (original_exists, backup_exists, temp_exists) {
+        (true, ..) => Cleanup::DeleteLeftovers,
+        (false, _, true) => Cleanup::RestoreTemp,
+        (false, true, false) => Cleanup::RestoreBackup,
+        (false, false, false) => Cleanup::Nothing,
+    }
+}
+
+/// Puts the folder right after a write or a crash: never leaves the credentials file missing
+/// while a copy exists, and never leaves a file holding tokens behind.
+fn apply_cleanup(path: &Path) {
+    let (tmp, bak) = (temp_path(path), backup_path(path));
+    match cleanup_plan(path.exists(), bak.exists(), tmp.exists()) {
+        Cleanup::DeleteLeftovers => {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(&bak);
+        }
+        Cleanup::RestoreTemp => {
+            if std::fs::rename(&tmp, path).is_ok() {
+                let _ = std::fs::remove_file(&bak);
+            }
+        }
+        Cleanup::RestoreBackup => {
+            let _ = std::fs::rename(&bak, path);
+        }
+        Cleanup::Nothing => {}
+    }
+}
+
+/// At startup: undo whatever a crash mid-write left (see [`cleanup_plan`]).
+pub fn recover_leftovers(path: &Path) {
+    apply_cleanup(path);
+}
+
+/// What to do when `ReplaceFileW` fails with this Win32 error.
+#[derive(Debug, PartialEq, Eq)]
+enum ReplaceFailure {
+    /// 1176 / 1177: the swap stopped half-way; try moving the temp over the target.
+    FallbackMove,
+    /// Anything else (not found, access denied, sharing violation, ACL merge...): the original is
+    /// untouched; report it.
+    Fail,
+}
+
+fn replace_failure(win32_code: u32) -> ReplaceFailure {
+    match win32_code {
+        1176 | 1177 => ReplaceFailure::FallbackMove, // ERROR_UNABLE_TO_MOVE_REPLACEMENT(_2)
+        _ => ReplaceFailure::Fail,
+    }
+}
+
 #[cfg(windows)]
 fn replace(path: &Path, tmp: &Path) -> Result<(), WriteError> {
     use windows::Win32::Storage::FileSystem::{
@@ -284,13 +408,25 @@ fn replace(path: &Path, tmp: &Path) -> Result<(), WriteError> {
     };
     use windows::core::HSTRING;
     let (dst, src) = (HSTRING::from(path.as_os_str()), HSTRING::from(tmp.as_os_str()));
-    // SAFETY: both arguments are valid NUL-terminated wide strings that outlive the calls.
-    unsafe {
-        if ReplaceFileW(&dst, &src, None, REPLACE_FILE_FLAGS(0), None, None).is_ok() {
+    let bak = backup_path(path);
+    let bak_h = HSTRING::from(bak.as_os_str());
+    // SAFETY: every argument is a valid NUL-terminated wide string that outlives the calls.
+    let first = unsafe { ReplaceFileW(&dst, &src, &bak_h, REPLACE_FILE_FLAGS(0), None, None) };
+    let err = match first {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&bak);
             return Ok(());
         }
-        MoveFileExW(&src, &dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
-            .map_err(|e| WriteError::Io(format!("replace: os error {}", e.code().0)))
+        Err(e) => e,
+    };
+    let code = (err.code().0 as u32) & 0xFFFF;
+    match replace_failure(code) {
+        ReplaceFailure::Fail => Err(WriteError::Io(format!("replace: os error {code}"))),
+        // SAFETY: as above.
+        ReplaceFailure::FallbackMove => unsafe {
+            MoveFileExW(&src, &dst, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+                .map_err(|e| WriteError::Io(format!("replace: os error {} then {}", code, (e.code().0 as u32) & 0xFFFF)))
+        },
     }
 }
 
@@ -309,13 +445,23 @@ mod tests {
         TokenSet { access_token: "new-a".into(), refresh_token: refresh.map(Into::into), expires_at_ms: 99_000 }
     }
 
-    /// Splits `s` into the chunks that surround `spans` (the parts that must be identical).
+    /// `s` with each of `spans` replaced by a marker: what must be identical outside the edits.
     fn outside(s: &str, spans: &[&str]) -> String {
         let mut r = s.to_string();
         for sp in spans {
             r = r.replacen(sp, "\u{0}", 1);
         }
         r
+    }
+
+    fn file_in(dir: &tempfile::TempDir, text: &str) -> PathBuf {
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    fn names(dir: &tempfile::TempDir) -> Vec<String> {
+        std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into()).collect()
     }
 
     #[test]
@@ -349,6 +495,14 @@ mod tests {
     }
 
     #[test]
+    fn patch_refuses_repeated_keys() {
+        let dup_key = r#"{"claudeAiOauth":{"accessToken":"a","accessToken":"b","expiresAt":1}}"#;
+        let dup_section = r#"{"claudeAiOauth":{"accessToken":"a","expiresAt":1},"claudeAiOauth":{}}"#;
+        assert_eq!(patch_credentials(dup_key, &set(None)), Err(PatchError::Malformed));
+        assert_eq!(patch_credentials(dup_section, &set(None)), Err(PatchError::Malformed));
+    }
+
+    #[test]
     #[allow(non_snake_case)]
     fn patch_missing_claudeAiOauth_is_error() {
         assert_eq!(patch_credentials(r#"{"mcpOAuth":{}}"#, &set(None)), Err(PatchError::NoOauthSection));
@@ -374,11 +528,11 @@ mod tests {
             texts.push(format!("{e} {e:?}"));
         }
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("SECRET-dir-free.json");
-        std::fs::write(&p, "SECRET").unwrap();
+        let p = file_in(&dir, r#"{"claudeAiOauth":{"accessToken":"SECRET","refreshToken":"SECRET-OTHER","expiresAt":1}}"#);
         for e in [
-            write_if_unchanged(&p, b"other", "SECRET").unwrap_err(),
-            write_if_unchanged(&dir.path().join("missing.json"), b"SECRET", "SECRET").unwrap_err(),
+            write_unless_superseded(&p, "SECRET", &t).unwrap_err(),
+            write_unless_superseded(&dir.path().join("missing.json"), "SECRET", &t).unwrap_err(),
+            WriteError::Patch(PatchError::MissingField("expiresAt")),
             WriteError::Io("x".into()),
         ] {
             texts.push(format!("{e} {e:?}"));
@@ -389,49 +543,113 @@ mod tests {
     }
 
     #[test]
-    fn write_aborts_when_file_changed_since_read() {
+    fn blanked_by_claude_code_still_writes_ours() {
+        // Claude Code lost a refresh race and cleared the tokens: ours are the only good ones.
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, "newer by claude code").unwrap();
-        let r = write_if_unchanged(&p, b"what we based on", "ours");
-        assert!(matches!(r, Err(WriteError::Changed)));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "newer by claude code");
-        assert!(!temp_path(&p).exists());
+        let p = file_in(&dir, r#"{"mcpOAuth":{"k":1},"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#);
+        write_unless_superseded(&p, "old-r", &set(Some("new-r"))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["claudeAiOauth"]["accessToken"], "new-a");
+        assert_eq!(v["claudeAiOauth"]["refreshToken"], "new-r");
+        assert_eq!(v["mcpOAuth"]["k"], 1);
+        assert_eq!(names(&dir).len(), 1, "{:?}", names(&dir));
+    }
+
+    #[test]
+    fn unrelated_change_meanwhile_is_kept_and_ours_written() {
+        let dir = tempfile::tempdir().unwrap();
+        // The file as the renewal read it had old-r; mcpOAuth changed during the request.
+        let changed = ORIGINAL.replace("MCP-KEEP", "MCP-CHANGED");
+        let p = file_in(&dir, &changed);
+        write_unless_superseded(&p, "old-r", &set(Some("new-r"))).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(outside(&changed, &["\"old-a\"", "\"old-r\"", "1000"]), outside(&out, &["\"new-a\"", "\"new-r\"", "99000"]));
+        assert!(out.contains("MCP-CHANGED") && out.contains("new-r"));
+    }
+
+    #[test]
+    fn different_refresh_token_in_file_aborts_and_adopts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = r#"{"claudeAiOauth":{"accessToken":"CLI-A","refreshToken":"CLI-R","expiresAt":5}}"#;
+        let p = file_in(&dir, theirs);
+        let r = write_unless_superseded(&p, "old-r", &set(Some("new-r")));
+        assert!(matches!(r, Err(WriteError::Superseded)));
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), theirs, "their tokens untouched");
+        assert_eq!(names(&dir).len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_already_holds_our_refresh_token_counts_as_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let ours = r#"{"claudeAiOauth":{"accessToken":"new-a","refreshToken":"new-r","expiresAt":9}}"#;
+        let p = file_in(&dir, ours);
+        write_unless_superseded(&p, "old-r", &set(Some("new-r"))).unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), ours);
     }
 
     #[test]
     fn write_replaces_atomically_and_leaves_no_temp() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, "old").unwrap();
-        write_if_unchanged(&p, b"old", "new text").unwrap();
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "new text");
-        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(names.len(), 1, "{names:?}");
+        let p = file_in(&dir, ORIGINAL);
+        write_unless_superseded(&p, "old-r", &set(Some("new-r"))).unwrap();
+        assert!(std::fs::read_to_string(&p).unwrap().contains("new-r"));
+        assert_eq!(names(&dir).len(), 1, "{:?}", names(&dir));
     }
 
     #[test]
     fn write_failure_keeps_original() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, "old").unwrap();
+        let p = file_in(&dir, ORIGINAL);
         // A directory squatting on the temp name makes the temp file impossible to create.
         std::fs::create_dir(temp_path(&p)).unwrap();
-        let r = write_if_unchanged(&p, b"old", "new");
+        let r = write_unless_superseded(&p, "old-r", &set(Some("new-r")));
         assert!(matches!(r, Err(WriteError::Io(_))));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), ORIGINAL);
     }
 
     #[test]
-    fn replace_failure_keeps_original() {
+    fn replace_failure_never_deletes_only_copy() {
+        for backup in [false, true] {
+            for temp in [false, true] {
+                let plan = cleanup_plan(false, backup, temp);
+                assert_ne!(plan, Cleanup::DeleteLeftovers, "backup={backup} temp={temp}");
+            }
+        }
+        assert_eq!(cleanup_plan(false, false, true), Cleanup::RestoreTemp);
+        assert_eq!(cleanup_plan(false, true, true), Cleanup::RestoreTemp);
+        assert_eq!(cleanup_plan(false, true, false), Cleanup::RestoreBackup);
+        assert_eq!(cleanup_plan(false, false, false), Cleanup::Nothing);
+        assert_eq!(cleanup_plan(true, true, true), Cleanup::DeleteLeftovers);
+        assert_eq!(cleanup_plan(true, false, false), Cleanup::DeleteLeftovers);
+    }
+
+    #[test]
+    fn replace_failure_codes_map_to_actions() {
+        assert_eq!(replace_failure(1176), ReplaceFailure::FallbackMove);
+        assert_eq!(replace_failure(1177), ReplaceFailure::FallbackMove);
+        for code in [2, 5, 32, 1175] {
+            assert_eq!(replace_failure(code), ReplaceFailure::Fail, "{code}");
+        }
+    }
+
+    #[test]
+    fn recover_leftovers_restores_a_missing_file_from_the_temp() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        std::fs::write(&p, "old").unwrap();
-        let tmp = temp_path(&p);
-        // The target's folder doesn't exist, so the swap step fails.
-        std::fs::write(&tmp, "x").unwrap();
-        let bad = dir.path().join("no-such-dir").join(".credentials.json");
-        assert!(replace(&bad, &tmp).is_err());
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "old");
+        std::fs::write(temp_path(&p), "only copy").unwrap();
+        recover_leftovers(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "only copy");
+        assert_eq!(names(&dir).len(), 1);
+    }
+
+    #[test]
+    fn recover_leftovers_deletes_a_stale_temp_beside_a_good_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = file_in(&dir, "good");
+        std::fs::write(temp_path(&p), "tokens").unwrap();
+        std::fs::write(backup_path(&p), "old tokens").unwrap();
+        recover_leftovers(&p);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "good");
+        assert_eq!(names(&dir).len(), 1);
     }
 }

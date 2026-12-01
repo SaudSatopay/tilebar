@@ -23,20 +23,17 @@ pub struct Renewable {
     pub scope: Option<String>,
 }
 
-/// How long before `expiresAt` a renewal is already due.
-pub const RENEW_EARLY_MS: i64 = 5 * 60_000;
+/// How long after `expiresAt` the dock waits before renewing. Claude Code renews 5 minutes
+/// before expiry whenever it runs, so this only ever fires when it isn't running (spec 5.9).
+pub const RENEW_GRACE_MS: i64 = 2 * 60_000;
 
-/// The refresh token (and scopes) when the access token has expired or expires within
-/// [`RENEW_EARLY_MS`]. `None`: nothing to renew, or nothing to renew with.
+/// The refresh token (and scopes) once the access token expired at least [`RENEW_GRACE_MS`] ago.
+/// `None`: not yet, or nothing to renew with. Never early.
 pub fn renewal_due(json: &str, now_ms: i64) -> Option<Renewable> {
-    let v: serde_json::Value = serde_json::from_str(json).ok()?;
-    let oauth = &v["claudeAiOauth"];
-    oauth["accessToken"].as_str().filter(|t| !t.is_empty())?;
-    let expires_at = oauth["expiresAt"].as_i64()?;
-    if expires_at > now_ms + RENEW_EARLY_MS {
-        return None;
+    match read_credentials(Some(json), now_ms - RENEW_GRACE_MS) {
+        CredStatus::ExpiredRenewable(r) => Some(r),
+        _ => None,
     }
-    renewable(oauth)
 }
 
 /// The refresh token (and scopes) whatever the expiry: for a 401, which says the token is bad.
@@ -80,11 +77,6 @@ pub fn claude_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("USERPROFILE")?).join(".claude"))
 }
 
-/// The file's text, or `None` if it can't be read. Read-only.
-pub fn read_credentials_file() -> Option<String> {
-    std::fs::read_to_string(credentials_path()?).ok()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,13 +104,14 @@ mod tests {
     }
 
     #[test]
-    fn renewal_is_due_five_minutes_early() {
+    fn renewal_waits_two_minutes_after_expiry() {
         let j = |exp: i64| format!(r#"{{"claudeAiOauth":{{"accessToken":"t","refreshToken":"r","expiresAt":{exp}}}}}"#);
-        let now = 1_000_000;
-        assert!(renewal_due(&j(now + RENEW_EARLY_MS + 1), now).is_none());
-        assert!(renewal_due(&j(now + RENEW_EARLY_MS), now).is_some());
-        assert!(renewal_due(&j(now - 1), now).is_some());
-        let no_refresh = format!(r#"{{"claudeAiOauth":{{"accessToken":"t","expiresAt":{now}}}}}"#);
+        let now = 10_000_000;
+        assert!(renewal_due(&j(now + 1), now).is_none(), "not expired");
+        assert!(renewal_due(&j(now - 1), now).is_none(), "just expired");
+        assert!(renewal_due(&j(now - RENEW_GRACE_MS + 1), now).is_none());
+        assert!(renewal_due(&j(now - RENEW_GRACE_MS), now).is_some());
+        let no_refresh = format!(r#"{{"claudeAiOauth":{{"accessToken":"t","expiresAt":{}}}}}"#, now - RENEW_GRACE_MS);
         assert!(renewal_due(&no_refresh, now).is_none());
     }
 
