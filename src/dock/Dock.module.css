@@ -17,6 +17,7 @@
   font-family: var(--font-text);
   white-space: nowrap;
   cursor: default;
+  position: relative;
 }
 
 .slot {
@@ -29,4 +30,66 @@
   align-items: center;
   height: var(--tile-height);
   padding: 0 5px;
+}
+
+/* Edit mode (the widget picker is open): each slot gets a box for its badge and the drag, and the
+   tile under it goes dead. Only transforms and opacity move. */
+[data-edit] .slot {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  touch-action: none;
+}
+[data-edit] .slot[data-widget="apps"] {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+[data-edit] .slot:not([data-widget="apps"]) {
+  cursor: grab;
+}
+[data-edit] .slot > :not([data-edit-badge]) {
+  pointer-events: none;
+}
+.slot[data-dragging] {
+  z-index: 2;
+  opacity: 0.85;
+  cursor: grabbing;
+  will-change: transform;
+}
+
+/* The − badge: top-left of the slot, 18 px. */
+.badge {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--weekday-red);
+  color: var(--text-1);
+  box-shadow: 0 0 0 1px var(--dock-rim);
+  font: 700 14px/1 var(--font-text);
+  cursor: default;
+}
+.badge:hover { filter: brightness(1.15); }
+.badge:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* A slot whose tile renders nothing (a hidden battery) has no box to badge. */
+.badge:only-child { display: none; }
+
+/* Where the dragged tile will land. */
+.dropMarker {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 0;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
 }

@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { battery, nowPlaying } from '../test/fixtures';
+import { battery, nowPlaying, screenTime } from '../test/fixtures';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import { Dock } from './Dock';
 
@@ -184,7 +184,10 @@ test('reports its width (rounded up) to Rust once mounted', async () => {
 test('each live tile fetches its own widget snapshot; frontend-only widgets fetch nothing', async () => {
   render(<Dock layout={['battery', 'day-progress']} />);
   await waitFor(() =>
-    expect(calls.filter(([c]) => c === 'snapshot')).toEqual([['snapshot', { event: 'widget:battery' }]]),
+    // (The dock itself also follows `dock:edit`; this is about its tiles.)
+    expect(calls.filter(([c, a]) => c === 'snapshot' && (a as { event: string }).event.startsWith('widget:'))).toEqual([
+      ['snapshot', { event: 'widget:battery' }],
+    ]),
   );
 });
 
@@ -440,4 +443,135 @@ test('the dock is capped at the screen width minus its side margins', () => {
   vi.spyOn(window.screen, 'width', 'get').mockReturnValue(1920);
   const { container } = render(<Dock layout={['battery']} />);
   expect((container.firstChild as HTMLElement).style.getPropertyValue('--dock-max-width')).toBe('1888px');
+});
+
+// --- Edit mode (the widget picker is open) ---
+
+const slot = (root: HTMLElement, id: string) => root.querySelector(`[data-widget="${id}"]`) as HTMLElement;
+const badges = (root: HTMLElement) => [...root.querySelectorAll('[data-edit-badge]')];
+const setLayoutCalls = () => calls.filter(([c]) => c === 'set_layout').map(([, a]) => (a as { ids: string[] }).ids);
+
+async function renderEditing(layout: string[], snapshots: Record<string, unknown> = {}) {
+  mockIPC(
+    (cmd, args) => {
+      calls.push([cmd, args]);
+      return cmd === 'snapshot' ? (snapshots[(args as { event: string }).event] ?? null) : null;
+    },
+    { shouldMockEvents: true },
+  );
+  const view = render(<Dock layout={layout} />);
+  await act(() => emit('dock:edit', { on: true }));
+  await waitFor(() => expect(view.container.querySelector('[data-edit]')).not.toBeNull());
+  return view;
+}
+
+test('edit_mode_shows_remove_badges_except_apps', async () => {
+  const { container } = render(<Dock layout={['battery', 'apps', 'clock-weather']} />);
+  expect(badges(container)).toHaveLength(0);
+  await act(() => emit('dock:edit', { on: true }));
+  await waitFor(() => expect(badges(container)).toHaveLength(2));
+  expect(slot(container, 'apps').querySelector('[data-edit-badge]')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Remove Battery' })).toBeInTheDocument();
+  await act(() => emit('dock:edit', { on: false }));
+  await waitFor(() => expect(badges(container)).toHaveLength(0));
+});
+
+test('clicking_badge_sets_layout_without_it', async () => {
+  const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
+  fireEvent.click(screen.getByRole('button', { name: 'Remove Battery' }));
+  await waitFor(() => expect(setLayoutCalls()).toEqual([['apps', 'clock-weather']]));
+  expect(container.querySelector('[data-edit]')).not.toBeNull();
+});
+
+test('edit_mode_disables_tile_clicks_and_popovers', async () => {
+  const { container } = await renderEditing(['battery', 'screen-time'], {
+    'widget:battery': battery,
+    'widget:screen-time': screenTime,
+  });
+  await waitFor(() => expect(slot(container, 'battery').querySelector('button')).not.toBeNull());
+  expect(registry['screen-time'].Popover).toBeDefined();
+  expect(slot(container, 'screen-time').hasAttribute('data-popover')).toBe(false);
+  fireEvent.click(slot(container, 'screen-time').firstElementChild!);
+  fireEvent.click(slot(container, 'battery').querySelector('button')!);
+  await new Promise((r) => setTimeout(r, 20));
+  const names = calls.map(([c]) => c);
+  expect(names).not.toContain('show_popover');
+  expect(names).not.toContain('open_settings');
+  expect(names).not.toContain('notification_center');
+});
+
+/** jsdom lays nothing out: give each slot a 100 px box side by side. */
+function layOut(root: HTMLElement) {
+  [...root.children]
+    .filter((c) => c.hasAttribute('data-widget'))
+    .forEach((el, i) => {
+      el.getBoundingClientRect = () =>
+        ({ left: i * 100, right: i * 100 + 100, top: 0, bottom: 60, width: 100, height: 60, x: i * 100, y: 0 }) as DOMRect;
+    });
+  root.getBoundingClientRect = () => ({ left: 0, right: 300, top: 0, bottom: 60, width: 300, height: 60, x: 0, y: 0 }) as DOMRect;
+}
+
+const press = (el: Element, type: string, x: number, id = 1) =>
+  fireEvent(el, Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, clientX: x }), { pointerId: id }));
+
+test('drag_reorder_calls_setLayout_with_moved_layout', async () => {
+  const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
+  const dock = container.firstElementChild as HTMLElement;
+  layOut(dock);
+  const battery = slot(container, 'battery');
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 130);
+  expect(battery.style.transform).toBe('translateX(80px)');
+  expect(battery).toHaveAttribute('data-dragging');
+  // Still before the apps slot's centre (150): it would land where it is, marker in its own gap.
+  expect(container.querySelector('[data-drop-marker]')).not.toBeNull();
+  press(dock, 'pointermove', 260); // right of the last slot's centre: the marker moves to the end
+  expect((container.querySelector('[data-drop-marker]') as HTMLElement).style.transform).toBe('translateX(302px)');
+  press(dock, 'pointerup', 260);
+  await waitFor(() => expect(setLayoutCalls()).toEqual([['apps', 'clock-weather', 'battery']]));
+  expect(battery.style.transform).toBe('');
+  expect(container.querySelector('[data-drop-marker]')).toBeNull();
+});
+
+test('drag_released_on_its_own_slot_or_cancelled_changes_nothing', async () => {
+  const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
+  const dock = container.firstElementChild as HTMLElement;
+  layOut(dock);
+  const battery = slot(container, 'battery');
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 70);
+  press(dock, 'pointerup', 70);
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 260);
+  fireEvent.keyDown(window, { key: 'Escape' });
+  press(dock, 'pointerup', 260);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(setLayoutCalls()).toEqual([]);
+  expect(battery.style.transform).toBe('');
+});
+
+test('apps_slot_cannot_be_dragged_and_a_badge_press_starts_no_drag', async () => {
+  const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
+  const dock = container.firstElementChild as HTMLElement;
+  layOut(dock);
+  press(slot(container, 'apps'), 'pointerdown', 150);
+  press(dock, 'pointermove', 20);
+  press(dock, 'pointerup', 20);
+  press(screen.getByRole('button', { name: 'Remove Battery' }), 'pointerdown', 50);
+  press(dock, 'pointermove', 260);
+  press(dock, 'pointerup', 260);
+  await new Promise((r) => setTimeout(r, 20));
+  expect(setLayoutCalls()).toEqual([]);
+  expect(slot(container, 'apps').style.transform).toBe('');
+});
+
+test('a hidden tile and an unrendered id keep their places when another tile moves', async () => {
+  // 'tray' has no widget in this build: it is not drawn, but it stays where it is in the layout.
+  const { container } = await renderEditing(['battery', 'tray', 'apps', 'clock-weather']);
+  const dock = container.firstElementChild as HTMLElement;
+  layOut(dock);
+  press(slot(container, 'battery'), 'pointerdown', 50);
+  press(dock, 'pointermove', 160);
+  press(dock, 'pointerup', 160);
+  await waitFor(() => expect(setLayoutCalls()).toEqual([['tray', 'apps', 'battery', 'clock-weather']]));
 });
