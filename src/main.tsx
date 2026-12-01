@@ -8,6 +8,7 @@ import { PopoverRoot } from "./popover/PopoverRoot";
 import { SettingsRoot } from "./settings/SettingsRoot";
 import "./styles/tokens.css";
 import "./styles/global.css";
+import "./styles/appearance.css";
 
 function windowLabel(): string {
   try {
