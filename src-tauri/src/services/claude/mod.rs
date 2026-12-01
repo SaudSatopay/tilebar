@@ -3,6 +3,7 @@
 //! read-only: no writes, no token refresh, no token or response body in the log.
 
 pub mod credentials;
+pub mod oauth;
 pub mod tokens;
 pub mod usage;
 
