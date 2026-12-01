@@ -324,8 +324,7 @@ pub fn set_popover_content_size(app: AppHandle, widget: String, width: f64, heig
         let Some(c) = cur.as_mut().filter(|c| c.widget == widget) else { return };
         let size = physical_size(width, height, c.scale);
         let gap = (GAP_DIP * c.scale).round() as i32;
-        // The dock is placed at the bottom until the shell follows the configured edge.
-        let (x, y) = popover_position(c.anchor, size, c.work, gap, Edge::Bottom);
+        let (x, y) = popover_position(c.anchor, size, c.work, gap, crate::shell::appbar::APPBAR.edge());
         let first = std::mem::replace(&mut c.pending, false);
         (Rect { left: x, top: y, right: x + size.0, bottom: y + size.1 }, first)
     };

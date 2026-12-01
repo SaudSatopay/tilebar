@@ -448,12 +448,12 @@ fn seed_pins_on_first_run(app: &AppHandle) {
     }
 }
 
-/// The icon size in physical pixels for the dock's current DPI.
+/// The icon size in physical pixels for the dock's current DPI and size (S / M / L).
 fn icon_px() -> u32 {
     let dock = crate::shell::dock_window::hwnd();
     let dpi = if dock.is_invalid() { 0 } else { unsafe { GetDpiForWindow(dock) } };
     let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
-    (ICON_DIP * scale).ceil() as u32
+    (ICON_DIP * scale * crate::shell::appbar::APPBAR.size_factor()).ceil() as u32
 }
 
 /// Initializes COM (STA) for its lifetime if this thread hasn't already; harmless if it has.

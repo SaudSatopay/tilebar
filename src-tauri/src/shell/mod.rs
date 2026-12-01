@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, SC_TASK
 
 use crate::appearance;
 use crate::config::{self, Config, DockEdge};
-use geometry::{Edge, Rect};
+use geometry::{metrics, Edge, Rect};
 use msgwindow::ShellMsg;
 
 impl From<RECT> for Rect {
@@ -56,10 +56,18 @@ pub fn setup(app: &App) -> anyhow::Result<()> {
     // Runs inside WM_ENDSESSION, before Windows may end the process.
     msgwindow::set_end_session_handler(taskbar::emergency_restore);
     spawn_shell_listener()?;
+    // Before the config is read, so a change in between is applied (twice at worst).
+    spawn_appearance_listener()?;
     let dock = app.get_webview_window("dock").context("dock window missing")?;
     let hwnd = dock_window::install(&dock)?;
     hide_taskbar(app);
-    appbar::APPBAR.register(hwnd, Edge::Bottom);
+    let (edge, dock_metrics) = {
+        let state = app.state::<Mutex<Config>>();
+        let cfg = state.lock().unwrap_or_else(PoisonError::into_inner);
+        (Edge::from(cfg.edge), metrics(cfg.size, cfg.shape))
+    };
+    appbar::APPBAR.set_placement(edge, dock_metrics); // not registered yet: only recorded
+    appbar::APPBAR.register(hwnd, edge);
     appbar::APPBAR.reposition();
     dock_window::show_no_activate(hwnd);
     startup_timing::log_dock_shown();
@@ -98,14 +106,37 @@ fn spawn_shell_listener() -> std::io::Result<()> {
     Ok(())
 }
 
-/// A new Explorer has no AppBars, has dropped auto-hide, and has new tray windows.
+/// Follows the appearance live (v2 spec §5.4, §5.5): a change of edge, size or shape is applied
+/// on the msgwindow thread (like every AppBar call), which re-registers or repositions. Nothing
+/// polls: the thread sleeps on the subscription.
+fn spawn_appearance_listener() -> std::io::Result<()> {
+    let rx = appearance::subscribe();
+    std::thread::Builder::new().name("appearance-listener".into()).spawn(move || {
+        while let Ok(mut latest) = rx.recv() {
+            // Only the newest placement matters when several changes queued up.
+            while let Ok(next) = rx.try_recv() {
+                latest = next;
+            }
+            let edge = Edge::from(latest.edge);
+            let dock_metrics = metrics(latest.size, latest.shape);
+            msgwindow::run_on_msg_thread(Box::new(move || {
+                let before = appbar::APPBAR.size_factor();
+                appbar::APPBAR.set_placement(edge, dock_metrics);
+                if appbar::APPBAR.size_factor() != before {
+                    // The apps re-extract their icons at the new pixel size.
+                    msgwindow::broadcast(ShellMsg::DisplayChanged);
+                }
+            }));
+        }
+    })?;
+    Ok(())
+}
+
+/// A new Explorer has no AppBars, has dropped auto-hide, and has new tray windows. The AppBar
+/// comes back on the current edge, not the bottom.
 fn on_taskbar_created() {
     tracing::info!("TaskbarCreated: Explorer restarted");
-    let hwnd = dock_window::hwnd();
-    if !hwnd.is_invalid() {
-        appbar::APPBAR.register(hwnd, Edge::Bottom);
-        appbar::APPBAR.reposition();
-    }
+    appbar::APPBAR.reregister_current();
     if let Some(mode) = taskbar::hidden_mode() {
         taskbar::rehide(mode);
     }
