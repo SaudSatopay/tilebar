@@ -4,6 +4,7 @@ mod config;
 mod dockimg;
 mod emit;
 mod popover;
+mod previews;
 mod services;
 mod settings;
 mod shell;
@@ -137,13 +138,19 @@ pub fn run() {
             apps::actions::app_click,
             apps::actions::app_action,
             apps::actions::app_menu_closed,
-            shell::tray::tray_click
+            shell::tray::tray_click,
+            previews::show_previews,
+            previews::hide_previews,
+            previews::set_preview_slots,
+            previews::preview_activate,
+            previews::preview_close
         ])
         .setup(move |app| {
             // First, so every window finds the snapshot when it loads.
             appearance::publish(app.handle());
             shell::setup(app)?;
             popover::setup(app);
+            previews::setup(app);
             // Release builds only: a dev build must not register its debug exe to start at login.
             #[cfg(not(debug_assertions))]
             settings::init_launch_at_login(app.handle());

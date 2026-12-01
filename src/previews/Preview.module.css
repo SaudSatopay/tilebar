@@ -1,0 +1,124 @@
+/* The hover preview window. Rust sizes the window to the card row (`previews::card_layout`:
+   8 px padding, 212 x 160 cards 8 px apart, a 48 px "+N" box), so the root fills it exactly and
+   the cards share its width. Each card's `.thumb` box is where Rust draws the live thumbnail. */
+.root {
+  position: fixed;
+  inset: 0;
+  box-sizing: border-box;
+  padding: 8px;
+  display: flex;
+  gap: 8px;
+  border-radius: 14px;
+  background: var(--popover-bg);
+  box-shadow: inset 0 0 0 1px var(--dock-rim);
+  color: var(--text-1);
+  font: 12px/1 var(--font-text);
+  overflow: hidden;
+  user-select: none;
+}
+
+.root[data-state="empty"] {
+  background: none;
+  box-shadow: none;
+}
+
+.bare {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: default;
+}
+
+.card {
+  position: relative;
+  flex: 1 1 212px;
+  min-width: 0;
+  display: flex;
+}
+
+.activate {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 10px;
+}
+
+.activate:hover {
+  background: var(--app-hover);
+}
+
+.title {
+  flex: none;
+  height: 24px;
+  /* Room for the × on the right. */
+  padding: 0 24px 0 2px;
+  line-height: 24px;
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.card[data-minimized] .title {
+  color: var(--text-2);
+}
+
+.thumb {
+  flex: 1;
+  min-height: 0;
+  border-radius: 6px;
+  background: var(--chip-fill);
+}
+
+.close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+  opacity: 0;
+  transition: opacity 120ms ease-out;
+}
+
+.card:hover .close,
+.close:focus-visible {
+  opacity: 1;
+}
+
+.close:hover {
+  color: var(--text-1);
+  background: var(--app-active);
+}
+
+.close svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+
+.more {
+  flex: 0 0 48px;
+  display: grid;
+  place-items: center;
+  color: var(--text-2);
+  font: 600 14px/1 var(--font-display);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .close {
+    transition: none;
+  }
+}

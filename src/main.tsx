@@ -5,6 +5,7 @@ import { Dock } from "./dock/Dock";
 import { AppearanceRoot } from "./lib/appearance";
 import { PickerRoot } from "./picker/PickerRoot";
 import { PopoverRoot } from "./popover/PopoverRoot";
+import { PreviewRoot } from "./previews/PreviewRoot";
 import { SettingsRoot } from "./settings/SettingsRoot";
 import "./styles/tokens.css";
 import "./styles/global.css";
@@ -31,6 +32,8 @@ async function main() {
     root = <SettingsRoot />;
   } else if (label === "picker") {
     root = <PickerRoot />;
+  } else if (label === "preview") {
+    root = <PreviewRoot />;
   } else {
     let mockData: Record<string, unknown> | undefined;
     // `import.meta.env.DEV` is false in builds, so the fixtures never reach the bundle.
