@@ -767,3 +767,47 @@ test('reorder lost capture and a right press drop the drag without a move', asyn
   await settle();
   expect(setLayoutCalls()).toEqual([]);
 });
+
+test('right_button_during_drag_via_pointermove_cancels', async () => {
+  const { container } = render(<Dock layout={['battery', 'apps']} />);
+  const dock = await startEdgeDrag(container);
+  pointer(dock, 'pointermove', 500, 2, 3); // left still held, right added: a move with buttons & 2
+  await waitFor(() => expect(offsetsSent()).toEqual([-530, 0]));
+  const menu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+  fireEvent(dock, menu);
+  expect(menu.defaultPrevented).toBe(true);
+  expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
+  pointer(dock, 'pointerup', 500);
+  await settle();
+  expect(calls.map(([c]) => c)).not.toContain('set_edge');
+  expect(escapeCalls()).toEqual([true, false]);
+});
+
+test('contextmenu_during_drag_cancels', async () => {
+  const { container } = render(<Dock layout={['battery', 'apps']} />);
+  const dock = await startEdgeDrag(container);
+  const menu = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+  fireEvent(dock, menu);
+  await waitFor(() => expect(offsetsSent()).toEqual([-530, 0]));
+  expect(menu.defaultPrevented).toBe(true);
+  expect(calls.map(([c]) => c)).not.toContain('show_dock_menu');
+  expect(escapeCalls()).toEqual([true, false]);
+});
+
+test('right button via pointermove or a context menu cancels a reorder drag', async () => {
+  const { container } = await renderEditing(['battery', 'apps', 'clock-weather']);
+  const dock = container.firstElementChild as HTMLElement;
+  layOut(dock);
+  const battery = slot(container, 'battery');
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 260);
+  fireEvent(dock, Object.assign(new MouseEvent('pointermove', { bubbles: true, button: 2, buttons: 3, clientX: 260 }), { pointerId: 1 }));
+  expect(battery.style.transform).toBe('');
+  press(battery, 'pointerdown', 50);
+  press(dock, 'pointermove', 260);
+  fireEvent.contextMenu(dock);
+  expect(battery.style.transform).toBe('');
+  press(dock, 'pointerup', 260);
+  await settle();
+  expect(setLayoutCalls()).toEqual([]);
+});

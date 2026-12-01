@@ -139,6 +139,12 @@ export function useEdgeDrag({ enabled, rootRef, edge, monitor = primaryMonitor }
       const p = press.current;
       if (!p || e.pointerId !== p.pointerId) return;
       if (e.buttons === 0) return finish(null); // the release was missed
+      if (e.buttons & 2) {
+        // Browsers report a right button pressed during a captured drag as a move, not a second
+        // pointerdown.
+        swallowMenu.current = p.active;
+        return finish(null);
+      }
       // Screen coordinates: the window moves under the pointer, so client coordinates drift.
       const dy = e.screenY - p.startScreenY;
       if (!p.active) {
@@ -170,11 +176,13 @@ export function useEdgeDrag({ enabled, rootRef, edge, monitor = primaryMonitor }
 
   /** True (after preventing it) for the context menu of the right press that cancelled a drag. */
   const swallowContextMenu = useCallback((e: MouseEvent) => {
-    const swallow = swallowMenu.current || press.current?.active === true;
+    const dragging = press.current?.active === true;
+    const swallow = swallowMenu.current || dragging;
     swallowMenu.current = false;
     if (swallow) e.preventDefault();
+    if (dragging) finish(null); // a context menu during a drag is a cancel
     return swallow;
-  }, []);
+  }, [finish]);
 
   return {
     handlers: { onPointerDown, onPointerMove, onPointerUp, onPointerCancel, onLostPointerCapture },

@@ -207,6 +207,7 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
       }}
       onContextMenu={(e) => {
         // The right press that cancelled an edge drag must not also pop the dock menu.
+        reorder.handlers.onPointerCancel(); // a context menu mid-drag cancels a reorder too
         if (!edgeDrag.swallowContextMenu(e)) onContextMenu(e);
       }}
     >

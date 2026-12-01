@@ -140,6 +140,7 @@ export function useReorder({ enabled, rootRef, canDrag, onMove }: Options) {
       const root = rootRef.current;
       if (!p || !root || e.pointerId !== p.pointerId) return;
       if (e.buttons === 0) return finish(false); // the release was missed
+      if (e.buttons & 2) return finish(false); // a right button pressed mid-drag arrives as a move
       const dx = e.clientX - p.startX;
       if (!p.active) {
         if (Math.abs(dx) < DRAG_THRESHOLD) return;
