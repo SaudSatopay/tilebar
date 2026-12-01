@@ -39,6 +39,18 @@ test('expired shows the refresh hint instead of numbers', () => {
   expect(screen.queryByRole('progressbar')).toBeNull();
 });
 
+test('sign_in_again_copy', () => {
+  render(<Tile data={withStatus('sign_in_again')} />);
+  expect(screen.getByText('Open Claude Code to sign in again')).toBeInTheDocument();
+  expect(screen.queryByRole('progressbar')).toBeNull();
+});
+
+test('a failed renewal keeps the open-Claude-Code hint', () => {
+  render(<Tile data={withStatus('renew_failed')} />);
+  expect(screen.getByText('Open Claude Code to refresh')).toBeInTheDocument();
+  expect(screen.queryByRole('progressbar')).toBeNull();
+});
+
 test('error keeps the last values, dimmed, with a warning dot', () => {
   const { container } = render(<Tile data={withStatus('error')} />);
   expect(screen.getByText('34%')).toBeInTheDocument();
