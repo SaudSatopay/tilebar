@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { useAppearance } from '../lib/appearance';
 import { cmd } from '../lib/ipc';
 import { moveWidget, removeWidget } from '../lib/layout';
 import { withMenu } from '../lib/menuLock';
@@ -16,6 +17,7 @@ import { StartButton } from '../widgets/apps/Tile';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import type { WidgetDef } from '../widgets/types';
 import styles from './Dock.module.css';
+import { useEdgeDrag } from './useEdgeDrag';
 import { useReorder } from './useReorder';
 
 /** `DOCK_SIDE_MARGIN_DIP` in `src-tauri/src/shell/geometry.rs`: Rust never makes the dock window
@@ -167,6 +169,11 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
     },
   });
 
+  // Edit mode: a press on a tile reorders it. Otherwise a press on the background drags the dock
+  // to the other edge.
+  const edge = useAppearance()?.edge ?? 'bottom';
+  const edgeDrag = useEdgeDrag({ enabled: !editing, rootRef: ref, edge });
+
   return (
     <div
       ref={ref}
@@ -177,15 +184,19 @@ export function Dock({ layout: fixed, mockData }: DockProps) {
       onPointerDown={(e) => {
         closePopoverUnlessOnPopoverTile(e);
         reorder.handlers.onPointerDown(e);
+        edgeDrag.handlers.onPointerDown(e);
       }}
       onPointerMove={(e) => {
         reorder.handlers.onPointerMove(e);
+        edgeDrag.handlers.onPointerMove(e);
       }}
       onPointerUp={(e) => {
         reorder.handlers.onPointerUp(e);
+        edgeDrag.handlers.onPointerUp(e);
       }}
       onPointerCancel={() => {
         reorder.handlers.onPointerCancel();
+        edgeDrag.handlers.onPointerCancel();
       }}
       onContextMenu={onContextMenu}
     >

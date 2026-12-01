@@ -575,3 +575,37 @@ test('a hidden tile and an unrendered id keep their places when another tile mov
   press(dock, 'pointerup', 160);
   await waitFor(() => expect(setLayoutCalls()).toEqual([['tray', 'apps', 'battery', 'clock-weather']]));
 });
+
+// --- Drag the dock to the other edge ---
+
+const edgeCalls = () => calls.map(([c]) => c).filter((c) => c === 'set_dock_drag_offset' || c === 'set_edge');
+const pointer = (el: Element, type: string, screenY: number) =>
+  fireEvent(el, Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, button: 0, screenY }), { pointerId: 7 }));
+
+test('dragging the dock background to the top half docks it at the top', async () => {
+  vi.spyOn(window.screen, 'height', 'get').mockReturnValue(1080);
+  const { container } = render(<Dock layout={['battery', 'apps']} />);
+  const dock = container.firstElementChild as HTMLElement;
+  pointer(dock, 'pointerdown', 1030);
+  pointer(dock, 'pointermove', 300);
+  await waitFor(() => expect(calls.find(([c]) => c === 'set_dock_drag_offset')?.[1]).toEqual({ dy: -730 }));
+  pointer(dock, 'pointerup', 300);
+  await waitFor(() => expect(edgeCalls()).toEqual(['set_dock_drag_offset', 'set_dock_drag_offset', 'set_edge']));
+  expect(calls.find(([c]) => c === 'set_edge')?.[1]).toEqual({ edge: 'top' });
+});
+
+test('a press on a tile never drags the dock, and edit mode turns the edge drag off', async () => {
+  const { container } = render(<Dock layout={['battery', 'apps']} />);
+  const dock = container.firstElementChild as HTMLElement;
+  const tile = slot(container, 'battery').firstElementChild!;
+  pointer(tile, 'pointerdown', 1030);
+  pointer(dock, 'pointermove', 300);
+  pointer(dock, 'pointerup', 300);
+  await act(() => emit('dock:edit', { on: true }));
+  await waitFor(() => expect(container.querySelector('[data-edit]')).not.toBeNull());
+  pointer(dock, 'pointerdown', 1030);
+  pointer(dock, 'pointermove', 300);
+  pointer(dock, 'pointerup', 300);
+  await new Promise((r) => setTimeout(r, 50));
+  expect(edgeCalls()).toEqual([]);
+});
