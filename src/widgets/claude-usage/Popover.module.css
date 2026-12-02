@@ -37,7 +37,7 @@
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #ffb340;
+  background: var(--warn);
 }
 
 .message {
@@ -75,7 +75,7 @@
   position: relative;
   height: 5px;
   border-radius: 2.5px;
-  background: rgb(255 255 255 / 0.16);
+  background: var(--meter-track);
   overflow: hidden;
 }
 
@@ -110,5 +110,5 @@
 }
 
 .refresh:hover {
-  background: rgb(255 255 255 / 0.18);
+  background: var(--chip-hover);
 }

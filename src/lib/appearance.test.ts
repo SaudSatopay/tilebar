@@ -4,7 +4,7 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { createElement } from 'react';
 import { afterEach, expect, test } from 'vitest';
 import type { Appearance } from './bindings/Appearance';
-import { AppearanceRoot, applyAppearanceToRoot, useAppearance } from './appearance';
+import { AppearanceRoot, applyAppearanceToRoot, useAppearance, useGlassActive } from './appearance';
 
 const top: Appearance = {
   edge: 'top',
@@ -56,4 +56,44 @@ test('AppearanceRoot follows dock:appearance: the snapshot, then each change, on
   await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('top 12h'));
   expect(document.documentElement.dataset.edge).toBe('top');
   expect(document.documentElement.dataset.style).toBe('solid_white');
+});
+
+function GlassProbe() {
+  const active = useGlassActive();
+  return createElement('output', null, active ? 'glass' : 'tint');
+}
+
+test('useGlassActive follows dock:glass and marks <html> data-glass="on" only while active', async () => {
+  mockIPC(
+    (cmd, args) =>
+      cmd === 'snapshot' && (args as { event: string }).event === 'dock:glass'
+        ? { active: true, width: 1234, height: 60 }
+        : null,
+    { shouldMockEvents: true },
+  );
+  const html = document.documentElement;
+  const { unmount } = render(createElement(GlassProbe));
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('glass'));
+  expect(html.dataset.glass).toBe('on');
+  // The size the glass last presented at: the CSS tints whatever lies beyond it (a dock that just
+  // grew), so no frame shows neither glass nor tint.
+  expect(html.style.getPropertyValue('--glass-width')).toBe('1234px');
+  expect(html.style.getPropertyValue('--glass-height')).toBe('60px');
+
+  // The glass presented at the dock's new width.
+  await act(() => emit('dock:glass', { active: true, width: 1280.5, height: 60 }));
+  await waitFor(() => expect(html.style.getPropertyValue('--glass-width')).toBe('1280.5px'));
+
+  // Any fallback (a failure, a Solid style, screenshots on) brings the CSS tint back.
+  await act(() => emit('dock:glass', { active: false, width: 0, height: 0 }));
+  await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('tint'));
+  expect(html.dataset.glass).toBeUndefined();
+  expect(html.style.getPropertyValue('--glass-width')).toBe('');
+
+  await act(() => emit('dock:glass', { active: true, width: 1234, height: 60 }));
+  await waitFor(() => expect(html.dataset.glass).toBe('on'));
+  // Leaving (the dock unmounting) never leaves the tint switched off.
+  unmount();
+  expect(html.dataset.glass).toBeUndefined();
+  expect(html.style.getPropertyValue('--glass-height')).toBe('');
 });

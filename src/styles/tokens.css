@@ -9,6 +9,8 @@
   /* Glass v1: flat tint, no blur (spec §6, §14). 0.40 matches the reference's darkening between
      tiles; text sits on tiles, whose fill brings the total behind text to ~0.53 (≈ 0.47 + 0.14). */
   --dock-bg: rgb(14 28 32 / 0.40);
+  /* The same tint, for where the refracting glass hasn't drawn yet (themes.css). */
+  --dock-tint: rgb(14 28 32 / 0.40);
   --dock-rim: rgb(255 255 255 / 0.07);
   /* Popover glass: the dock's tint, darker and more opaque, since the popover floats over any
      window (on a light one the dock's tint went mid-grey). Over white it is ~rgb(50 62 65):
@@ -45,4 +47,55 @@
   --app-hover: rgb(255 255 255 / 0.06);
   --app-active: rgb(255 255 255 / 0.1);
   --watch-blue: #1f7ff2;
+
+  /* Tile details. Every colour a tile paints is a token (v2 spec §5.6), so a style can swap it;
+     tokens.test.ts fails on any literal colour left in src/widgets or src/dock. */
+  --hairline: rgb(255 255 255 / 0.07);
+  --divider: rgb(255 255 255 / 0.06);
+  --meter-track: rgb(255 255 255 / 0.16);
+  --chip-hover: rgb(255 255 255 / 0.18);
+  --icon-chip: rgb(255 255 255 / 0.07);
+  --icon-chip-glyph: rgb(255 255 255 / 0.5);
+  --slider-track: rgb(255 255 255 / 0.13);
+  --slider-muted: rgb(255 255 255 / 0.32);
+  --slider-knob: #fff;
+  --slider-knob-shadow: rgb(0 0 0 / 0.25);
+  --dot-on: #fff;
+  --toggle-text: rgb(255 255 255 / 0.92);
+  --toggle-divider: rgb(255 255 255 / 0.2);
+  --accent-soft: rgb(10 132 255 / 0.13);
+  --link-underline: rgb(255 255 255 / 0.25);
+  --bars-baseline: rgb(255 255 255 / 0.22);
+  --bar: #2e8ae8;
+  --bar-current: #6cb2ff;
+  --warn: #ffb340;
+  --weather-cloud: #f4f6f8;
+  /* On the battery's own blue gradient, the same in every style. */
+  --battery-sheen: rgb(255 255 255 / 0.18);
+  --battery-edge: rgb(0 40 80 / 0.18);
+  --battery-text: #fff;
+  --battery-bubble: rgb(255 255 255 / 0.5);
+  /* Now playing: album art rings, the idle grooved disc, the play button. */
+  --art-ring: rgb(255 255 255 / 0.92);
+  --art-edge: rgb(255 255 255 / 0.08);
+  --disc-ring: rgb(255 255 255 / 0.28);
+  --disc-label: rgb(255 255 255 / 0.22);
+  --disc-groove: #1b1b1e;
+  --disc-a: #1d1d21;
+  --disc-b: #26262b;
+  --play-fill: rgb(255 255 255 / 0.92);
+  --play-glyph: #101214;
+
+  /* The Settings window: a light, Windows-style form. Solid black makes it dark. */
+  --settings-scheme: light;
+  --settings-bg: #f3f3f3;
+  --settings-text: #1b1b1b;
+  --settings-text-2: #444;
+  --settings-legend: #555;
+  --settings-border: #bbb;
+  --settings-list-border: #ccc;
+  --settings-field: #fff;
+  --settings-hover: #e6f0ff;
+  --settings-error-bg: #fde7e9;
+  --settings-error-text: #a4262c;
 }

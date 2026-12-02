@@ -7,6 +7,7 @@ import { PickerRoot } from "./picker/PickerRoot";
 import { PopoverRoot } from "./popover/PopoverRoot";
 import { SettingsRoot } from "./settings/SettingsRoot";
 import "./styles/tokens.css";
+import "./styles/themes.css";
 import "./styles/global.css";
 import "./styles/appearance.css";
 

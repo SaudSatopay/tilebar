@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::geometry::Rect;
 use super::msgwindow::{self, ShellMsg};
-use super::{appbar, dock_window};
+use super::{appbar, dock_window, glass};
 use crate::emit::{ChangeEmitter, SnapshotStore};
 use crate::services::Paused;
 
@@ -167,6 +167,8 @@ pub fn start(app: AppHandle, snapshots: SnapshotStore, paused: Paused) -> std::i
                 dock_window::show_no_activate(hwnd);
             }
             paused.0.store(now, Ordering::Release);
+            // The capture session may keep fullscreen apps from independent flip: close it.
+            glass::set_dock_hidden(now);
             emitter.emit(DockState { hidden_for_fullscreen: now });
         };
         evaluate(None);

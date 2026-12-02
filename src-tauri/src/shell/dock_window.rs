@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE, HWND_TOPMOST,
     STYLESTRUCT, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WM_DESTROY, WM_HOTKEY, WM_DPICHANGED, WM_NCDESTROY, WM_STYLECHANGING,
-    WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_WINDOWPOSCHANGED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use super::appbar::{APPBAR, APPBAR_CALLBACK};
@@ -195,6 +195,8 @@ unsafe extern "system" fn subclass_proc(
             }
             return LRESULT(0);
         }
+        // The glass follows the dock's position and size (it posts to its own thread).
+        WM_WINDOWPOSCHANGED => super::glass::dock_moved(),
         // Give the band back while the HWND is still valid; RunEvent::Exit comes after this.
         WM_DESTROY => APPBAR.unregister(),
         WM_NCDESTROY => {

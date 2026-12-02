@@ -18,10 +18,10 @@
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  background: rgb(255 255 255 / 0.07);
+  background: var(--icon-chip);
   display: grid;
   place-items: center;
-  color: rgb(255 255 255 / 0.5);
+  color: var(--icon-chip-glyph);
 }
 
 .name {
@@ -47,7 +47,7 @@
   margin-top: 7.75px;
   height: 20px;
   border-radius: 10px;
-  background: rgb(255 255 255 / 0.13);
+  background: var(--slider-track);
   /* Pointer drags set the volume; touch panning must not take them over. */
   touch-action: none;
 }
@@ -69,10 +69,10 @@
   width: var(--knob);
   height: var(--knob);
   border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 0.5px 2px rgb(0 0 0 / 0.25);
+  background: var(--slider-knob);
+  box-shadow: 0 0.5px 2px var(--slider-knob-shadow);
 }
 
 .muted .fill {
-  background: rgb(255 255 255 / 0.32);
+  background: var(--slider-muted);
 }

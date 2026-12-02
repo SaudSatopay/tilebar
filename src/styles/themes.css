@@ -1,0 +1,93 @@
+/* Styles (v2 spec §5.6): token sets that override tokens.css, switched by data-style on each
+   window's <html> (src/lib/appearance.ts). Glass is the default and lives in tokens.css. */
+
+/* The refracting glass draws behind the dock (dock:glass active): the dock drops its CSS tint,
+   but only where the glass has drawn. --glass-width/--glass-height are the size it last presented
+   at; when the dock grows, its content is laid out (and this tint shows past the old size) before
+   the window and the glass catch up, so no strip ever shows neither glass nor tint. Past the glass
+   the tint also covers its old rounded corner (up to --dock-radius back). In steady state both
+   layers start beyond the dock and paint nothing. Any failure clears data-glass and the whole v1
+   tint is back (v2 spec §5.1 step 6).
+   The glass size is in viewport px, but this paints on the dock root, which the S/M/L size zooms
+   by --size-factor: dividing by it keeps the stops at the glass's real edge (fix round 2, N1). */
+:root[data-glass="on"] {
+  --dock-bg:
+    linear-gradient(
+      to right,
+      transparent calc(var(--glass-width, 0px) / var(--size-factor, 1) - min(var(--dock-radius), max(0px, 100% - var(--glass-width, 0px) / var(--size-factor, 1)))),
+      var(--dock-tint) 0
+    ),
+    linear-gradient(
+      to bottom,
+      transparent calc(var(--glass-height, 0px) / var(--size-factor, 1) - min(var(--dock-radius), max(0px, 100% - var(--glass-height, 0px) / var(--size-factor, 1)))),
+      var(--dock-tint) 0
+    );
+}
+
+/* Solid black (v2 spec §5.6): opaque near-black dock and tiles, white text. No glass runs. */
+:root[data-style="solid_black"] {
+  --dock-bg: #0b0b0c;
+  --dock-rim: rgb(255 255 255 / 0.08);
+  --tile-fill: #18181a;
+  --tile-border: rgb(255 255 255 / 0.06);
+  /* The Glass value (0.45) gives 4.49:1 on these tiles: just short of 4.5:1. */
+  --text-3: rgb(255 255 255 / 0.5);
+  --popover-bg: #111113;
+  --popover-text-3: rgb(255 255 255 / 0.58);
+
+  --settings-scheme: dark;
+  --settings-bg: #18181a;
+  --settings-text: #f2f2f3;
+  --settings-text-2: #c4c4c8;
+  --settings-legend: #a9a9ae;
+  --settings-border: #4a4a50;
+  --settings-list-border: #3a3a40;
+  --settings-field: #0b0b0c;
+  --settings-hover: #24324a;
+  --settings-error-bg: #3b1416;
+  --settings-error-text: #ff9a9f;
+}
+
+/* Solid white: opaque near-white dock, white tiles with a faint border, dark text. Accents stay
+   unless they fail contrast: the weekday red is text and darkens (5.4:1 on white); the blue
+   accent is only glyphs and rings (3.6:1, enough for non-text). */
+:root[data-style="solid_white"] {
+  --dock-bg: #f4f4f5;
+  --dock-rim: rgb(0 0 0 / 0.08);
+  --tile-fill: #ffffff;
+  --tile-border: rgb(0 0 0 / 0.08);
+  --chip-fill: rgb(0 0 0 / 0.06);
+  --popover-bg: #ffffff;
+  --popover-text-3: rgb(0 0 0 / 0.55);
+
+  --text-1: #18181b;
+  --text-2: rgb(0 0 0 / 0.6);
+  /* Real text too (the Claude tile's reset line, placeholders): 4.9:1 on white. */
+  --text-3: rgb(0 0 0 / 0.56);
+
+  --weekday-red: #d70015;
+  --app-hover: rgb(0 0 0 / 0.05);
+  --app-active: rgb(0 0 0 / 0.08);
+
+  --hairline: rgb(0 0 0 / 0.08);
+  --divider: rgb(0 0 0 / 0.08);
+  --meter-track: rgb(0 0 0 / 0.1);
+  --chip-hover: rgb(0 0 0 / 0.1);
+  --icon-chip: rgb(0 0 0 / 0.06);
+  --icon-chip-glyph: rgb(0 0 0 / 0.55);
+  --slider-track: rgb(0 0 0 / 0.1);
+  --slider-muted: rgb(0 0 0 / 0.25);
+  --slider-knob-shadow: rgb(0 0 0 / 0.3);
+  --dot-on: #18181b;
+  --toggle-text: rgb(0 0 0 / 0.8);
+  --toggle-divider: rgb(0 0 0 / 0.15);
+  --accent-soft: rgb(10 132 255 / 0.12);
+  --link-underline: rgb(0 0 0 / 0.3);
+  --bars-baseline: rgb(0 0 0 / 0.15);
+  --weather-cloud: #c3c9d2;
+  --art-ring: rgb(0 0 0 / 0.12);
+  --art-edge: rgb(0 0 0 / 0.1);
+  --disc-ring: rgb(0 0 0 / 0.2);
+  --play-fill: #18181b;
+  --play-glyph: #ffffff;
+}

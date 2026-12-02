@@ -128,6 +128,8 @@ pub fn run() {
             shell::set_edge,
             shell::set_dock_drag_offset,
             shell::dock_window::set_drag_escape,
+            shell::glass::set_glass_tiles,
+            shell::glass::glass_freeze,
             shell::ms_settings::open_settings,
             services::audio::set_volume,
             services::audio::toggle_mute,
