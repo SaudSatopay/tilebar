@@ -32,6 +32,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 
 use super::super::geometry::Rect;
+use crate::config::{DockEdge, DockShape};
 
 const HLSL: &str = include_str!("shader.hlsl");
 
@@ -79,6 +80,42 @@ impl Tint {
     /// The Glass style: the v1 tint colour `rgb(14 28 32)` (`--dock-bg`), as the spike tuned it.
     pub const GLASS: Tint =
         Tint { rgb: [14.0 / 255.0, 28.0 / 255.0, 32.0 / 255.0], alpha: 0.42, saturation: 1.15, rim: 0.16, highlight: 0.032 };
+}
+
+/// The dock's shape and edge, as the glass draws them (v2 spec §5.5).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlassShape {
+    pub shape: DockShape,
+    pub edge: DockEdge,
+}
+
+/// The glass outline for the shader (physical px): the rounded rect is the dock window grown by
+/// `grow_top` / `grow_bottom` past those sides, and `inner` says which side faces the screen
+/// (-1 the top, +1 the bottom): the rim is lit from that side and the soft highlight runs along it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Outline {
+    pub radius: f32,
+    pub grow_top: f32,
+    pub grow_bottom: f32,
+    pub inner: f32,
+}
+
+/// The outline for `shape` at the knob scale `k` (the dock's height / [`KNOB_HEIGHT`]).
+/// - Pill: the dock rect with four rounded corners, the rim all round, lit from the top-left, and
+///   the highlight along the top (v1 and the spike, whatever the edge).
+/// - Full width: the bar is flush with the screen edge (final review I-1). The rect grows past the
+///   edge side by the radius plus the bevel, so the edge-side corners, rim and refraction band all
+///   fall outside the window: square corners there, the glass fills the bar to the screen edge,
+///   and only the inner side keeps its rounded corners, rim and highlight (the top for a bottom
+///   dock, the bottom for a top dock), as the CSS draws it (`appearance.css`).
+pub fn outline(shape: GlassShape, k: f32) -> Outline {
+    let radius = knob::RADIUS * k;
+    let past_edge = (knob::RADIUS + knob::BEVEL) * k;
+    match (shape.shape, shape.edge) {
+        (DockShape::Pill, _) => Outline { radius, grow_top: 0.0, grow_bottom: 0.0, inner: -1.0 },
+        (DockShape::FullWidth, DockEdge::Bottom) => Outline { radius, grow_top: 0.0, grow_bottom: past_edge, inner: -1.0 },
+        (DockShape::FullWidth, DockEdge::Top) => Outline { radius, grow_top: past_edge, grow_bottom: 0.0, inner: 1.0 },
+    }
 }
 
 /// Where the dock and its crop sit in the capture (monitor-relative physical px).
@@ -265,8 +302,51 @@ struct Params {
     tile_radius: f32,
     highlight: f32,
     tile_count: f32,
-    _pad: [f32; 2],
+    grow_top: f32,
+    grow_bottom: f32,
+    inner: f32,
+    _pad: [f32; 3],
     tiles: [[f32; 4]; MAX_TILES],
+}
+
+/// The knobs' scale for a dock at `geom`: its height / [`KNOB_HEIGHT`].
+fn knob_scale(geom: &Geometry) -> f32 {
+    (f64::from(geom.dock.height()) / KNOB_HEIGHT) as f32
+}
+
+/// The shader's constants for one frame of the dock at `geom`, sampling a crop taken for `crop`,
+/// with `tint`, the `tiles` (dock-relative physical px, at most [`MAX_TILES`]) and `shape`'s
+/// outline. `sigma` and `dir` are set per blur pass.
+fn frame_params(geom: &Geometry, crop: &Geometry, tint: &Tint, tiles: &[Rect], shape: GlassShape) -> Params {
+    let (sw, sh) = crop.crop_size();
+    let (dw, dh) = geom.dock_size();
+    let k = knob_scale(geom);
+    let o = outline(shape, k);
+    let (c, w) = (crop.clip, crop.want);
+    let mut p = Params {
+        src_size: [sw as f32, sh as f32],
+        dock_size: [dw as f32, dh as f32],
+        margin: crop_offset(geom, crop),
+        valid: [(c.left - w.left) as f32, (c.top - w.top) as f32, (c.right - w.left) as f32, (c.bottom - w.top) as f32],
+        tint: [tint.rgb[0], tint.rgb[1], tint.rgb[2], tint.alpha],
+        radius: o.radius,
+        bevel: knob::BEVEL * k,
+        refract: knob::REFRACT * k,
+        rim: tint.rim,
+        sat: tint.saturation,
+        edge: knob::EDGE_SHARP,
+        tile_radius: knob::TILE_RADIUS * k,
+        highlight: tint.highlight,
+        grow_top: o.grow_top,
+        grow_bottom: o.grow_bottom,
+        inner: o.inner,
+        ..Default::default()
+    };
+    for (slot, t) in p.tiles.iter_mut().zip(tiles.iter().take(MAX_TILES)) {
+        *slot = [t.left as f32, t.top as f32, t.right as f32, t.bottom as f32];
+    }
+    p.tile_count = tiles.len().min(MAX_TILES) as f32;
+    p
 }
 
 struct Tex {
@@ -514,35 +594,16 @@ impl Renderer {
         Ok(())
     }
 
-    /// Renders the latest crop with `tint` and the `tiles` (dock-relative physical px) and
-    /// presents it. Blocks ≈ 50 ms in `Present` while a capture session runs (Task B1).
-    pub fn render(&mut self, tint: &Tint, tiles: &[Rect]) -> anyhow::Result<()> {
+    /// Renders the latest crop with `tint`, the `tiles` (dock-relative physical px) and the
+    /// dock's `shape`, and presents it. Blocks ≈ 50 ms in `Present` while a capture session runs
+    /// (Task B1).
+    pub fn render(&mut self, tint: &Tint, tiles: &[Rect], shape: GlassShape) -> anyhow::Result<()> {
         // The crop may predate a resize: sample it where it was taken (the shader clamps the rest).
         let cg = self.crop_geom;
         let (sw, sh) = cg.crop_size();
         let (dw, dh) = self.geom.dock_size();
-        let k = (f64::from(dh) / KNOB_HEIGHT) as f32;
-        let (c, w) = (cg.clip, cg.want);
-        let mut p = Params {
-            src_size: [sw as f32, sh as f32],
-            dock_size: [dw as f32, dh as f32],
-            margin: crop_offset(&self.geom, &cg),
-            valid: [(c.left - w.left) as f32, (c.top - w.top) as f32, (c.right - w.left) as f32, (c.bottom - w.top) as f32],
-            tint: [tint.rgb[0], tint.rgb[1], tint.rgb[2], tint.alpha],
-            radius: knob::RADIUS * k,
-            bevel: knob::BEVEL * k,
-            refract: knob::REFRACT * k,
-            rim: tint.rim,
-            sat: tint.saturation,
-            edge: knob::EDGE_SHARP,
-            tile_radius: knob::TILE_RADIUS * k,
-            highlight: tint.highlight,
-            ..Default::default()
-        };
-        for (slot, t) in p.tiles.iter_mut().zip(tiles.iter().take(MAX_TILES)) {
-            *slot = [t.left as f32, t.top as f32, t.right as f32, t.bottom as f32];
-        }
-        p.tile_count = tiles.len().min(MAX_TILES) as f32;
+        let k = knob_scale(&self.geom);
+        let mut p = frame_params(&self.geom, &cg, tint, tiles, shape);
         let viewport = |w: u32, h: u32| D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -727,15 +788,105 @@ mod tests {
 
     #[test]
     fn the_constants_match_the_shader_layout() {
-        // 7 rows of 16 bytes, then 16 tile rects, in the order of `cbuffer P`.
-        assert_eq!(size_of::<Params>(), 7 * 16 + MAX_TILES * 16);
+        // 8 rows of 16 bytes, then 16 tile rects, in the order of `cbuffer P`.
+        assert_eq!(size_of::<Params>(), 8 * 16 + MAX_TILES * 16);
         assert_eq!(std::mem::offset_of!(Params, margin), 16);
         assert_eq!(std::mem::offset_of!(Params, valid), 32);
         assert_eq!(std::mem::offset_of!(Params, tint), 48);
         assert_eq!(std::mem::offset_of!(Params, radius), 64);
         assert_eq!(std::mem::offset_of!(Params, rim), 80);
         assert_eq!(std::mem::offset_of!(Params, highlight), 96);
-        assert_eq!(std::mem::offset_of!(Params, tiles), 112);
+        assert_eq!(std::mem::offset_of!(Params, grow_top), 104);
+        assert_eq!(std::mem::offset_of!(Params, grow_bottom), 108);
+        assert_eq!(std::mem::offset_of!(Params, inner), 112);
+        assert_eq!(std::mem::offset_of!(Params, tiles), 128);
+    }
+
+    /// The app can't be run to see a shader error: D3DCompile needs no GPU, so compile here.
+    #[test]
+    fn the_shader_compiles() {
+        for (entry, target) in [("vs_main", "vs_5_0"), ("ps_blur", "ps_5_0"), ("ps_final", "ps_5_0")] {
+            if let Err(e) = compile(entry, target) {
+                panic!("{e:#}");
+            }
+        }
+    }
+
+    /// `ps_final`'s outline distance (shader.hlsl): negative inside, its magnitude the depth from
+    /// the nearest edge, for the pixel centre `p` of a dock of `dock` px.
+    fn sd_outline(p: [f32; 2], dock: [f32; 2], o: &Outline) -> f32 {
+        let lo = [0.0, -o.grow_top];
+        let hb = [(dock[0] - lo[0]) * 0.5, (dock[1] + o.grow_bottom - lo[1]) * 0.5];
+        let lp = [p[0] - (lo[0] + hb[0]), p[1] - (lo[1] + hb[1])];
+        let q = [lp[0].abs() - hb[0] + o.radius, lp[1].abs() - hb[1] + o.radius];
+        (q[0].max(0.0).powi(2) + q[1].max(0.0).powi(2)).sqrt() + q[0].max(q[1]).min(0.0) - o.radius
+    }
+
+    /// The shader's coverage of a pixel at distance `d` (`saturate(0.5 - d)`).
+    fn coverage(d: f32) -> f32 {
+        (0.5 - d).clamp(0.0, 1.0)
+    }
+
+    // Final review I-1: the full-width bar is flush with the screen edge.
+    #[test]
+    fn full_width_glass_squares_the_edge_side() {
+        // A 60 px bar across a 1920 px monitor (k = 1), at the bottom and at the top.
+        let dock = [1920.0, 60.0];
+        let cases = [
+            (DockEdge::Bottom, Rect { left: 0, top: 1020, right: 1920, bottom: 1080 }, 59.5, 0.5, -1.0),
+            (DockEdge::Top, Rect { left: 0, top: 0, right: 1920, bottom: 60 }, 0.5, 59.5, 1.0),
+        ];
+        for (edge, rect, edge_row, inner_row, inner) in cases {
+            let shape = GlassShape { shape: DockShape::FullWidth, edge };
+            let o = outline(shape, 1.0);
+            // The corner pixels on the screen-edge side are fully covered: square, no desktop.
+            for x in [0.5, 1919.5] {
+                assert_eq!(coverage(sd_outline([x, edge_row], dock, &o)), 1.0, "{edge:?} edge corner at x {x}");
+            }
+            // Along the screen edge the glass is deeper than the bevel: no lit rim (1.5 px), no
+            // refraction band and no highlight (both fade out within the bevel).
+            for x in [40.0, 960.0, 1880.0] {
+                let depth = -sd_outline([x, edge_row], dock, &o);
+                assert!(depth >= knob::BEVEL, "{edge:?}: depth {depth} at the screen edge, x {x}");
+            }
+            // The inner side keeps its rounded corners, and its rim sits on the edge pixel.
+            assert_eq!(coverage(sd_outline([0.5, inner_row], dock, &o)), 0.0, "{edge:?} inner corner");
+            assert_eq!(coverage(sd_outline([1919.5, inner_row], dock, &o)), 0.0, "{edge:?} inner corner");
+            assert!((-sd_outline([960.0, inner_row], dock, &o) - 0.5).abs() < 1e-3, "{edge:?} inner rim");
+            // The rim is lit from, and the highlight runs along, the inner side.
+            assert_eq!(o.inner, inner, "{edge:?}");
+            // The constants carry it (a 60 px dock: k = 1), and the outline scales with the dock.
+            let geom = Geometry::new(rect, MONITOR).unwrap();
+            let p = frame_params(&geom, &geom, &Tint::GLASS, &[], shape);
+            assert_eq!((p.radius, p.inner), (knob::RADIUS, inner));
+            let past = knob::RADIUS + knob::BEVEL;
+            let grown = if edge == DockEdge::Bottom { (0.0, past) } else { (past, 0.0) };
+            assert_eq!((p.grow_top, p.grow_bottom), grown, "{edge:?}");
+            assert_eq!(outline(shape, 1.5).radius, knob::RADIUS * 1.5);
+            assert!(outline(shape, 1.5).grow_top.max(outline(shape, 1.5).grow_bottom) >= (knob::RADIUS + knob::BEVEL) * 1.5);
+        }
+    }
+
+    #[test]
+    fn pill_glass_keeps_all_corners() {
+        let dock = [1400.0, 60.0];
+        for edge in [DockEdge::Bottom, DockEdge::Top] {
+            let shape = GlassShape { shape: DockShape::Pill, edge };
+            let o = outline(shape, 1.0);
+            // v1 and the spike's look, whatever the edge: nothing grown, lit from the top-left.
+            assert_eq!(o, Outline { radius: knob::RADIUS, grow_top: 0.0, grow_bottom: 0.0, inner: -1.0 });
+            for corner in [[0.5, 0.5], [1399.5, 0.5], [0.5, 59.5], [1399.5, 59.5]] {
+                assert_eq!(coverage(sd_outline(corner, dock, &o)), 0.0, "{edge:?} corner {corner:?}");
+            }
+            // The rim runs round all four sides.
+            for side in [[700.0, 0.5], [700.0, 59.5], [0.5, 30.0], [1399.5, 30.0]] {
+                assert!((-sd_outline(side, dock, &o) - 0.5).abs() < 1e-3, "{edge:?} side {side:?}");
+            }
+            let geom = dock_at(260, 1660);
+            let p = frame_params(&geom, &geom, &Tint::GLASS, &[], shape);
+            assert_eq!((p.radius, p.grow_top, p.grow_bottom, p.inner), (knob::RADIUS, 0.0, 0.0, -1.0));
+        }
+        assert_eq!(GlassShape::default(), GlassShape { shape: DockShape::Pill, edge: DockEdge::Bottom });
     }
 
     /// The v1 dock at 100 %, and the same dock 46 px wider (an app opened), re-centred.

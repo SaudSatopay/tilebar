@@ -3,7 +3,7 @@
 //   1-2. separable Gaussian, sigma = the glass blur      (src -> tmp -> blurA)
 //   3-4. separable Gaussian, sigma = the softer tile blur (src -> tmp -> blurB)
 //   5.   at dock size: rounded-rect alpha, rim refraction, dispersion, saturation, tint, rim light,
-//        top highlight, and blurB under the tiles. Output premultiplied.
+//        inner-side highlight, and blurB under the tiles. Output premultiplied.
 // All lengths are physical px; Rust scales the knobs with the dock's height.
 
 cbuffer P : register(b0) {
@@ -13,7 +13,9 @@ cbuffer P : register(b0) {
   float4 tint;                       // rgb (0..1) + alpha
   float radius; float bevel; float refractPx; float sigma;
   float rim; float sat; float edgeSharp; float tileRadius;
-  float highlight; float tileCount; float2 pad0;
+  float highlight; float tileCount;
+  float growTop; float growBottom;   // the outline grows this far past the dock's top / bottom
+  float inner; float3 pad0;          // the side facing the screen: -1 top, +1 bottom
   float4 tiles[16];                  // tile rects in dock px: l, t, r, b
 };
 
@@ -73,8 +75,11 @@ float tileMask(float2 p) {
 
 float4 ps_final(VSOut i) : SV_Target {
   float2 p = i.pos.xy;
-  float2 hb = dockSize * 0.5;
-  float2 lp = p - hb;
+  // The outline: the dock rect, grown past the screen edge for the full-width bar, so the corners,
+  // rim and refraction band on that side fall outside the window (square, flush with the edge).
+  float2 lo = float2(0, -growTop);
+  float2 hb = (float2(dockSize.x, dockSize.y + growBottom) - lo) * 0.5;
+  float2 lp = p - (lo + hb);
   float d = sdRR(lp, hb, radius);
   float alpha = saturate(0.5 - d);                 // analytic AA of the rounded rect
   if (alpha <= 0) return float4(0, 0, 0, 0);
@@ -101,8 +106,9 @@ float4 ps_final(VSOut i) : SV_Target {
   col = lerp(l.xxx, col, sat);
   col = lerp(col, tint.rgb, tint.a);
   float rimLine = saturate(1.0 - abs(depth - 0.75));
-  float light = 0.35 + 0.65 * saturate(dot(n, normalize(float2(-0.35, -1))));
+  // Lit from the inner side's left (the top-left, except a full-width top dock's bottom-left).
+  float light = 0.35 + 0.65 * saturate(dot(n, normalize(float2(-0.35, inner))));
   col += rim * rimLine * light;
-  col += highlight * saturate(1 - depth / 7) * saturate(-n.y);
+  col += highlight * saturate(1 - depth / 7) * saturate(inner * n.y);
   return float4(saturate(col) * alpha, alpha);     // premultiplied
 }

@@ -44,11 +44,11 @@ use super::dock_window;
 use super::geometry::Rect;
 use super::msgwindow::{self, ShellMsg};
 use crate::appearance;
-use crate::config::{Config, DockStyle};
+use crate::config::{Config, DockEdge, DockShape, DockStyle};
 use crate::emit::{ChangeEmitter, SnapshotStore};
 use crate::popover::{anchor_to_screen, AnchorRect};
 use capture::{frame_touches_dock, Capture, NoDirtyRegions, OnFrame};
-use render::{DeviceRemovedWatch, Geometry, Renderer, Tint, MAX_TILES};
+use render::{DeviceRemovedWatch, Geometry, GlassShape, Renderer, Tint, MAX_TILES};
 use scheduler::{Action, Failure, GlassScheduler, Recovery, POLICY};
 
 pub const EVENT: &str = "dock:glass";
@@ -84,6 +84,8 @@ enum Cmd {
     Tiles(Vec<AnchorRect>),
     #[expect(dead_code, reason = "tint variants (clear, deeper, midnight) are 'later' (v2 spec §2 item 1)")]
     Tint(Tint),
+    /// The dock's shape or edge changed (`dock:appearance`): the outline to draw.
+    Shape(GlassShape),
     /// The dock window moved or resized.
     Moved,
     /// Rebuild device, renderer and capture (display or DPI change, lost device).
@@ -222,6 +224,7 @@ struct Worker {
     withdrew: bool,
     tiles: Vec<AnchorRect>,
     tint: Tint,
+    shape: GlassShape,
     deadline: Option<Instant>,
     rebuild_at: Option<Instant>,
     /// Just built: the visual has no image yet, so the first crop renders at once instead of
@@ -266,6 +269,11 @@ impl Worker {
                     Cmd::Tint(t) => {
                         self.tint = t;
                         self.content_changed(now);
+                    }
+                    Cmd::Shape(s) => {
+                        if std::mem::replace(&mut self.shape, s) != s {
+                            self.content_changed(now);
+                        }
                     }
                     Cmd::Moved => moved = true,
                     // A display change or a wake: rebuild now. The ladder carries on unless it had
@@ -438,7 +446,7 @@ impl Worker {
         }
     }
 
-    /// Tiles or tint changed: re-render from the crop we have.
+    /// Tiles, tint or shape changed: re-render from the crop we have.
     fn content_changed(&mut self, now: Instant) {
         if self.shared.gpu().as_ref().is_some_and(Renderer::has_crop) {
             let a = self.sched.on_frame(now, true);
@@ -469,7 +477,7 @@ impl Worker {
         let result = {
             let mut gpu = self.shared.gpu();
             match gpu.as_mut() {
-                Some(r) if r.has_crop() => r.render(&self.tint, &tiles).map(|()| r.geometry()),
+                Some(r) if r.has_crop() => r.render(&self.tint, &tiles, self.shape).map(|()| r.geometry()),
                 _ => return false,
             }
         };
@@ -540,6 +548,12 @@ impl GlassHandle {
         self.shared.post(Cmd::Tint(tint));
     }
 
+    /// The dock's shape and edge: the full-width bar's glass is square and unlit on the screen
+    /// edge's side (v2 spec §5.5).
+    pub fn set_shape(&self, shape: GlassShape) {
+        self.shared.post(Cmd::Shape(shape));
+    }
+
     /// The dock window moved or resized.
     pub fn dock_moved(&self) {
         self.shared.post(Cmd::Moved);
@@ -603,6 +617,7 @@ pub fn start(dock: HWND, monitor: HMONITOR) -> anyhow::Result<GlassHandle> {
         withdrew: false,
         tiles: Vec::new(),
         tint: Tint::GLASS,
+        shape: GlassShape::default(),
         deadline: None,
         rebuild_at: None,
         urgent: false,
@@ -678,7 +693,7 @@ pub fn wanted(style: DockStyle, in_screenshots: bool) -> bool {
 
 /// What a shell message means for the glass.
 #[derive(Debug, PartialEq, Eq)]
-enum ShellEffect {
+pub(crate) enum ShellEffect {
     /// Set (`true`) or clear a pause reason.
     Pause(u8, bool),
     /// Clear a pause reason and rebuild (the device may not survive sleep).
@@ -686,7 +701,9 @@ enum ShellEffect {
     Rebuild,
 }
 
-fn shell_effect(msg: &ShellMsg) -> Option<ShellEffect> {
+/// `ShellMsg::IconSizeChanged` (S / M / L) is ignored: the dock window resizes and the glass
+/// follows it ([`dock_moved`]) without rebuilding its device.
+pub(crate) fn shell_effect(msg: &ShellMsg) -> Option<ShellEffect> {
     match *msg {
         ShellMsg::DisplayChanged => Some(ShellEffect::Rebuild),
         ShellMsg::Session(WTS_SESSION_LOCK) => Some(ShellEffect::Pause(pause::LOCKED, true)),
@@ -707,6 +724,7 @@ struct Controller {
     paused: u8,
     frozen: bool,
     tiles: Vec<AnchorRect>,
+    shape: GlassShape,
 }
 
 static CONTROLLER: Mutex<Controller> = Mutex::new(Controller {
@@ -717,6 +735,7 @@ static CONTROLLER: Mutex<Controller> = Mutex::new(Controller {
     paused: 0,
     frozen: false,
     tiles: Vec::new(),
+    shape: GlassShape { shape: DockShape::Pill, edge: DockEdge::Bottom },
 });
 
 /// Never held across a join or a wait on another thread (the dock's subclass takes it).
@@ -748,6 +767,7 @@ fn reconcile() {
                     h.freeze(true);
                 }
                 h.set_tiles(c.tiles.clone());
+                h.set_shape(c.shape);
                 c.handle = Some(h);
                 tracing::info!("glass: started");
             }
@@ -794,23 +814,24 @@ pub fn setup(app: &AppHandle) {
     let shell = msgwindow::subscribe();
     // The config lock is released before the controller is taken: the controller stays a leaf
     // lock (the dock subclass takes it on the UI thread).
-    let (style, in_screenshots) = {
+    let (style, in_screenshots, shape) = {
         let cfg = app.state::<Mutex<Config>>();
         let cfg = cfg.lock().unwrap_or_else(PoisonError::into_inner);
-        (cfg.style, cfg.glass_in_screenshots)
+        (cfg.style, cfg.glass_in_screenshots, GlassShape { shape: cfg.shape, edge: cfg.edge })
     };
     {
         let mut c = controller();
         c.ready = true;
         c.style = style;
         c.in_screenshots = in_screenshots;
+        c.shape = shape;
     }
     reconcile();
     #[cfg(debug_assertions)]
     spawn_freeze_window();
     let spawned = std::thread::Builder::new().name("glass-style".into()).spawn(move || {
         for a in styles {
-            if std::mem::replace(&mut controller().style, a.style) != a.style {
+            if appearance_changed(&a) {
                 reconcile();
             }
         }
@@ -840,6 +861,19 @@ pub fn setup(app: &AppHandle) {
     if let Err(e) = spawned {
         tracing::warn!("glass: no shell listener: {e}");
     }
+}
+
+/// Follows an appearance change: a new shape or edge goes to the running glass (and is kept for
+/// the next start); returns whether the style changed, so the caller reconciles.
+fn appearance_changed(a: &appearance::Appearance) -> bool {
+    let shape = GlassShape { shape: a.shape, edge: a.edge };
+    let mut c = controller();
+    if std::mem::replace(&mut c.shape, shape) != shape
+        && let Some(h) = &c.handle
+    {
+        h.set_shape(shape);
+    }
+    std::mem::replace(&mut c.style, a.style) != a.style
 }
 
 /// The config may have changed "Show dock in screenshots" (Settings): start or stop to match.

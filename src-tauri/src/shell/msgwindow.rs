@@ -34,6 +34,11 @@ pub enum ShellMsg {
     TaskbarCreated,
     /// `WM_DISPLAYCHANGE`.
     DisplayChanged,
+    /// The dock's size (S / M / L) changed: its icons are drawn at a new pixel size. Synthetic
+    /// (never from Windows): only the apps re-extract their icons. The dock re-places itself and
+    /// the glass follows the window, so unlike [`ShellMsg::DisplayChanged`] nothing rebuilds or
+    /// re-enumerates (final review m-2).
+    IconSizeChanged,
     /// A shell-hook message (`HSHELL_*` code, `lParam`; for window events the HWND). The
     /// window registers itself with `RegisterShellHookWindow` at startup.
     ShellHook(u32, isize),

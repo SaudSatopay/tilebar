@@ -128,15 +128,23 @@ fn spawn_appearance_listener() -> std::io::Result<()> {
             let factor = latest.size_factor;
             msgwindow::run_on_msg_thread(Box::new(move || {
                 let before = appbar::APPBAR.size_factor();
+                // Re-places the dock itself; the glass follows the window (`WM_WINDOWPOSCHANGED`).
                 appbar::APPBAR.set_placement(edge, dock_metrics, factor);
-                if appbar::APPBAR.size_factor() != before {
-                    // The apps re-extract their icons at the new pixel size.
-                    msgwindow::broadcast(ShellMsg::DisplayChanged);
+                if let Some(msg) = after_size_factor_change(before, appbar::APPBAR.size_factor()) {
+                    msgwindow::broadcast(msg);
                 }
             }));
         }
     })?;
     Ok(())
+}
+
+/// What a placement that took the dock's zoom from `before` to `after` broadcasts: only
+/// [`ShellMsg::IconSizeChanged`] (the apps re-extract their icons at the new pixel size), never
+/// `DisplayChanged`, which would rebuild the glass's device (a tint blink) and re-enumerate every
+/// window (final review m-2).
+pub(crate) fn after_size_factor_change(before: f64, after: f64) -> Option<ShellMsg> {
+    (before != after).then_some(ShellMsg::IconSizeChanged)
 }
 
 /// A new Explorer has no AppBars, has dropped auto-hide, and has new tray windows. The AppBar
