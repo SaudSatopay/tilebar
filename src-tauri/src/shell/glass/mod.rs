@@ -26,12 +26,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::Context;
+use anyhow::{anyhow, Context};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use ts_rs::TS;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -46,18 +47,32 @@ use crate::appearance;
 use crate::config::{Config, DockStyle};
 use crate::emit::{ChangeEmitter, SnapshotStore};
 use crate::popover::{anchor_to_screen, AnchorRect};
-use capture::{frame_touches_dock, Capture, OnFrame};
-use render::{Geometry, Renderer, Tint, MAX_TILES};
-use scheduler::{Action, GlassScheduler, POLICY};
+use capture::{frame_touches_dock, Capture, NoDirtyRegions, OnFrame};
+use render::{DeviceRemovedWatch, Geometry, Renderer, Tint, MAX_TILES};
+use scheduler::{Action, Failure, GlassScheduler, Recovery, POLICY};
 
 pub const EVENT: &str = "dock:glass";
 
-/// Payload of `dock:glass` (with a snapshot): whether the glass is drawing behind the dock. While
-/// true the dock drops its CSS tint (`data-glass="on"`); false brings the v1 tint back.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, TS)]
+/// Payload of `dock:glass` (with a snapshot): whether the glass is drawing behind the dock, and
+/// the size (dock-window CSS px) it last presented at. While active the dock drops its CSS tint
+/// wherever the glass has drawn (`data-glass="on"`, `--glass-width/height`); inactive brings the
+/// whole v1 tint back.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, TS)]
 #[ts(export)]
 pub struct GlassState {
     pub active: bool,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl GlassState {
+    pub const INACTIVE: GlassState = GlassState { active: false, width: 0.0, height: 0.0 };
+
+    /// Active, presented for a dock window at `dock` (physical px) at `scale`.
+    pub fn presented(dock: Rect, scale: f64) -> GlassState {
+        let css = |px: i32| (f64::from(px) / scale * 100.0).round() / 100.0;
+        GlassState { active: true, width: css(dock.width()), height: css(dock.height()) }
+    }
 }
 
 // ------------------------------------------------------------------------------------- worker
@@ -75,6 +90,10 @@ enum Cmd {
     Recreate,
     /// Debug: stop rendering and let captures see the dock (`WDA_NONE`), or back.
     Freeze(bool),
+    /// The device of build `n` was removed (`DeviceRemovedWatch`), maybe with nothing rendering.
+    DeviceRemoved(u64),
+    /// Build `n`'s capture delivers frames of another size than its monitor.
+    FrameSizeMismatch(u64),
     Stop,
 }
 
@@ -91,8 +110,8 @@ struct Shared {
     gpu: Mutex<Option<Renderer>>,
     /// Copy the next frame whatever its dirty rects say: no crop yet, or the dock moved.
     need_src: AtomicBool,
-    /// A frame of the wrong size asked for a rebuild that hasn't run yet.
-    rebuild_asked: AtomicBool,
+    /// This build's capture already reported a frame-size mismatch.
+    mismatch_reported: AtomicBool,
 }
 
 impl Shared {
@@ -133,37 +152,49 @@ impl Shared {
     }
 }
 
-/// How long to wait before the `n`th consecutive rebuild after a failure; `None`: stop retrying
-/// until a display change, an unlock, a wake-up or a style change asks again.
-fn retry_delay(n: u32) -> Option<Duration> {
-    match n {
-        1 => Some(Duration::from_secs(1)),
-        2 => Some(Duration::from_secs(5)),
-        3 => Some(Duration::from_secs(30)),
-        _ => None,
+/// What a failure means for [`Recovery`].
+fn failure_kind(e: &anyhow::Error) -> Failure {
+    if e.downcast_ref::<NoDirtyRegions>().is_some() {
+        Failure::Unsupported
+    } else if render::is_device_lost(e) {
+        Failure::DeviceLost
+    } else {
+        Failure::Other
     }
 }
 
-/// The capture callback: copy the crop of frames that touch the dock and wake the worker.
-fn frame_callback(shared: Arc<Shared>) -> Arc<OnFrame> {
-    Arc::new(move |tex: &ID3D11Texture2D, size: (i32, i32), dirty: Option<&[Rect]>| {
+/// How long the dock shows the tint before the glass detaches, so the tint (an IPC event, a React
+/// commit and a WebView2 frame away) is on screen first (review M3). About 4 frames at 60 Hz.
+const TINT_LEAD: Duration = Duration::from_millis(64);
+
+/// Set once the capture can't report dirty regions: the glass never runs again (fix round 1, I3).
+static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// The capture callback for build `generation`: copy the crop of frames that touch the dock and
+/// wake the worker.
+fn frame_callback(shared: Arc<Shared>, generation: u64) -> Arc<OnFrame> {
+    Arc::new(move |tex: &ID3D11Texture2D, size: (i32, i32), dirty: &[Rect]| {
         let mut gpu = shared.gpu();
-        let Some(r) = gpu.as_mut() else { return };
+        // A callback still in flight from an older build must not touch the new device (M6).
+        let Some(r) = gpu.as_mut().filter(|r| r.generation() == generation) else { return };
         let g = r.geometry();
         if size != g.monitor_size {
-            // A resolution change landed before the display-change rebuild.
+            // A resolution change landed before the display-change rebuild, or the frames never
+            // match (DPI virtualisation): a failure, with backoff (I4).
             drop(gpu);
-            if !shared.rebuild_asked.swap(true, Ordering::AcqRel) {
-                shared.post(Cmd::Recreate);
+            if !shared.mismatch_reported.swap(true, Ordering::AcqRel) {
+                shared.post(Cmd::FrameSizeMismatch(generation));
             }
             return;
         }
         let forced = shared.need_src.load(Ordering::Acquire);
-        let touches = forced || dirty.is_none_or(|d| frame_touches_dock(d, g.dock, g.margin));
-        if !touches {
+        if !forced && !frame_touches_dock(dirty, g.dock, g.margin) {
             return;
         }
-        r.copy_crop(tex);
+        if let Err(e) = r.copy_crop(tex) {
+            tracing::warn!("glass: copying the crop failed: {e:#}");
+            return;
+        }
         shared.need_src.store(false, Ordering::Release);
         drop(gpu);
         shared.touched();
@@ -174,23 +205,27 @@ struct Worker {
     /// The dock HWND, as an integer (HWND isn't `Send`).
     dock: isize,
     shared: Arc<Shared>,
-    on_frame: Arc<OnFrame>,
     sched: GlassScheduler,
+    recovery: Recovery,
+    /// Bumped at every build; capture callbacks and device-removed signals carry it.
+    generation: u64,
     /// The device, monitor (HMONITOR as an integer) and dock DPI of the current build (`None`:
     /// not built).
     built: Option<(ID3D11Device, isize, u32)>,
     capture: Option<Capture>,
+    watch: Option<DeviceRemovedWatch>,
     paused: bool,
     frozen: bool,
     /// The current build has presented (`dock:glass` is active).
     presented: bool,
+    /// `dock:glass` was just withdrawn: wait [`TINT_LEAD`] before detaching the glass.
+    withdrew: bool,
     tiles: Vec<AnchorRect>,
     tint: Tint,
     deadline: Option<Instant>,
     rebuild_at: Option<Instant>,
-    failures: u32,
-    /// The swap chain has no current image (just built or resized): render the next crop at once
-    /// instead of waiting for the hold rule, so the dock is never left without glass or tint.
+    /// Just built: the visual has no image yet, so the first crop renders at once instead of
+    /// waiting for the hold rule.
     urgent: bool,
 }
 
@@ -218,7 +253,9 @@ impl Worker {
                     Cmd::Pause => self.paused = true,
                     Cmd::Resume => {
                         self.paused = false;
-                        if self.built.is_none() && self.rebuild_at.is_none() {
+                        // A failure left nothing to resume: an unlock or a fullscreen exit tries
+                        // again (a new ladder if it had given up).
+                        if self.built.is_none() && self.rebuild_at.is_none() && self.recovery.on_external() {
                             self.rebuild_at = Some(now);
                         }
                     }
@@ -231,12 +268,23 @@ impl Worker {
                         self.content_changed(now);
                     }
                     Cmd::Moved => moved = true,
+                    // A display change or a wake: rebuild now. The ladder carries on unless it had
+                    // given up.
                     Cmd::Recreate => {
-                        self.shared.rebuild_asked.store(false, Ordering::Release);
-                        self.teardown();
-                        self.failures = 0;
-                        self.rebuild_at = Some(now);
+                        if self.recovery.on_external() {
+                            self.teardown();
+                            self.rebuild_at = Some(now);
+                        }
                     }
+                    Cmd::DeviceRemoved(g) if g == self.generation && self.built.is_some() => {
+                        let lost = windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED);
+                        self.fail(anyhow::Error::from(lost).context("the GPU signalled device removal"), now);
+                    }
+                    Cmd::FrameSizeMismatch(g) if g == self.generation && self.built.is_some() => {
+                        self.fail(anyhow!("the capture's frames don't match the monitor's size"), now);
+                    }
+                    // Signals from an older build.
+                    Cmd::DeviceRemoved(_) | Cmd::FrameSizeMismatch(_) => {}
                     Cmd::Freeze(on) => {
                         self.frozen = on;
                         exclude(self.hwnd(), !on);
@@ -253,8 +301,11 @@ impl Worker {
             }
             self.reconcile_capture(now);
             if touched && self.urgent {
-                // Stays urgent if a resize dropped the crop in between.
+                // Stays urgent if no crop has arrived yet.
                 self.urgent = !self.render(now);
+                if !self.urgent {
+                    self.sched.note_render(now);
+                }
             } else if touched {
                 let a = self.sched.on_frame(now, true);
                 self.act(a, now);
@@ -267,14 +318,17 @@ impl Worker {
         }
     }
 
-    /// Builds device, renderer and exclusion; the capture follows in `reconcile_capture`.
+    /// Builds device, renderer, device-removed watch and exclusion; the capture follows in
+    /// `reconcile_capture`.
     fn build(&mut self, now: Instant) {
         self.teardown();
+        self.generation += 1;
+        let generation = self.generation;
         let built = (|| -> anyhow::Result<_> {
             let (monitor, monitor_rect) = monitor_of(self.hwnd()).context("no monitor for the dock")?;
             let geom = Geometry::new(window_rect(self.hwnd())?, monitor_rect).context("the dock is not on its monitor")?;
             let (dev, ctx) = render::create_device(monitor_rect)?;
-            let renderer = Renderer::new(dev.clone(), ctx, self.hwnd(), geom)?;
+            let renderer = Renderer::new(dev.clone(), ctx, self.hwnd(), geom, generation)?;
             Ok((dev, monitor, renderer))
         })();
         match built {
@@ -282,8 +336,18 @@ impl Worker {
                 // Before the capture starts, so no frame ever shows the dock itself.
                 exclude(self.hwnd(), !self.frozen);
                 *self.shared.gpu() = Some(renderer);
+                let shared = self.shared.clone();
+                let on_removed = Box::new(move || shared.post(Cmd::DeviceRemoved(generation)));
+                self.watch = match DeviceRemovedWatch::new(&dev, on_removed) {
+                    Ok(w) => Some(w),
+                    Err(e) => {
+                        tracing::warn!("glass: no device-removed signal ({e:#}); a lost device shows at the next render");
+                        None
+                    }
+                };
                 self.built = Some((dev, monitor.0 as isize, dpi_of(self.hwnd())));
                 self.shared.need_src.store(true, Ordering::Release);
+                self.shared.mismatch_reported.store(false, Ordering::Release);
                 self.urgent = true;
                 tracing::info!("glass: built for the dock at {:?}", window_rect(self.hwnd()).ok());
                 let a = self.sched.on_recreated();
@@ -293,16 +357,28 @@ impl Worker {
         }
     }
 
-    /// Drops capture, then renderer (which detaches the glass), and withdraws `dock:glass`.
+    /// Withdraws `dock:glass` (the whole tint comes back); true if it was active.
+    fn withdraw(&mut self) -> bool {
+        if !self.presented {
+            return false;
+        }
+        self.presented = false;
+        emit_state(GlassState::INACTIVE);
+        true
+    }
+
+    /// Withdraws `dock:glass`, then drops capture, watch and renderer (which detaches the glass).
     fn teardown(&mut self) {
+        let withdrew = self.withdraw() | std::mem::take(&mut self.withdrew);
         self.capture = None;
+        self.watch = None;
+        if withdrew && self.shared.gpu().is_some() {
+            std::thread::sleep(TINT_LEAD);
+        }
         *self.shared.gpu() = None;
         self.built = None;
         self.deadline = None;
-        if self.presented {
-            self.presented = false;
-            emit(false);
-        }
+        self.urgent = false;
     }
 
     /// The capture runs while built, not paused and not frozen.
@@ -311,7 +387,8 @@ impl Worker {
         if want && self.capture.is_none() {
             let Some((dev, monitor, _)) = &self.built else { return };
             self.shared.need_src.store(true, Ordering::Release);
-            match Capture::start(dev, HMONITOR(*monitor as _), self.on_frame.clone()) {
+            let on_frame = frame_callback(self.shared.clone(), self.generation);
+            match Capture::start(dev, HMONITOR(*monitor as _), on_frame) {
                 Ok(c) => {
                     self.capture = Some(c);
                     tracing::info!("glass: capture started");
@@ -339,17 +416,23 @@ impl Worker {
         let resized = {
             let mut gpu = self.shared.gpu();
             let Some(r) = gpu.as_mut() else { return };
-            if r.geometry() == geom {
+            let old = r.geometry();
+            if old == geom {
                 return;
             }
-            r.resize(geom)
+            let size_changed = (old.dock.width(), old.dock.height()) != (geom.dock.width(), geom.dock.height());
+            r.resize(geom).map(|()| size_changed)
         };
         match resized {
-            // A fresh crop for the new place, rendered as soon as it arrives (the dock's own
-            // repaint delivers a frame).
-            Ok(()) => {
+            Ok(size_changed) => {
+                // A fresh crop for the new place, rendered under the hold rule (a pure move keeps
+                // its image: M2).
                 self.shared.need_src.store(true, Ordering::Release);
-                self.urgent = true;
+                // A new size: re-render the last crop at it right away. Meanwhile the CSS tints
+                // whatever lies past the size the glass last presented at (I5).
+                if size_changed && self.render(now) {
+                    self.sched.note_render(now);
+                }
             }
             Err(e) => self.fail(e.context("following the dock"), now),
         }
@@ -371,55 +454,61 @@ impl Worker {
                 self.render(now);
             }
             Action::FallBackToTint => {
-                if self.presented {
-                    self.presented = false;
-                    emit(false);
+                if self.withdraw() {
+                    self.withdrew = true;
                 }
             }
         }
     }
 
-    /// Renders the current crop; false when there is none yet (the forced next frame brings one).
+    /// Renders the current crop and reports the size it presented at; false when there is no
+    /// crop yet (the forced next frame brings one).
     fn render(&mut self, now: Instant) -> bool {
         let scale = f64::from(dpi_of(self.hwnd())) / 96.0;
         let tiles: Vec<Rect> = self.tiles.iter().take(MAX_TILES).map(|a| anchor_to_screen(*a, (0, 0), scale)).collect();
         let result = {
             let mut gpu = self.shared.gpu();
             match gpu.as_mut() {
-                Some(r) if r.has_crop() => r.render(&self.tint, &tiles),
+                Some(r) if r.has_crop() => r.render(&self.tint, &tiles).map(|()| r.geometry()),
                 _ => return false,
             }
         };
         match result {
-            Ok(()) if !self.presented => {
-                self.presented = true;
-                self.failures = 0;
-                emit(true);
-                tracing::info!("glass: first frame presented");
+            Ok(geom) => {
+                emit_state(GlassState::presented(geom.dock, scale));
+                if !self.presented {
+                    self.presented = true;
+                    self.recovery.on_presented(now);
+                    tracing::info!("glass: first frame presented");
+                }
             }
-            Ok(()) => {}
             Err(e) => self.fail(e.context("rendering"), now),
         }
         true
     }
 
-    /// Any capture or GPU failure: back to the CSS tint, drop everything, retry with backoff.
+    /// Any capture or GPU failure: back to the CSS tint at once, drop everything, and rebuild on
+    /// [`Recovery`]'s schedule (1 s, 5 s, 30 s, then give up).
     fn fail(&mut self, e: anyhow::Error, now: Instant) {
-        let lost = render::is_device_lost(&e);
+        let kind = failure_kind(&e);
         let a = self.sched.on_failure();
         self.act(a, now);
         self.teardown();
-        self.failures += 1;
-        // A lost device usually comes back at once (driver update, TDR).
-        let delay = if lost && self.failures == 1 { Some(Duration::from_millis(250)) } else { retry_delay(self.failures) };
+        let delay = self.recovery.on_failure(now, kind);
         self.rebuild_at = delay.map(|d| now + d);
-        tracing::warn!(
-            "glass: {e:#}; using the CSS tint{}",
-            match delay {
-                Some(d) => format!(", retrying in {} ms", d.as_millis()),
-                None => ", until the display, session or style changes".into(),
+        if self.recovery.gave_up() {
+            // Given up on the tint: let screenshots see the dock again (M9). A build re-excludes.
+            exclude(self.hwnd(), false);
+        }
+        match (kind, delay) {
+            (Failure::Unsupported, _) => {
+                if !UNSUPPORTED.swap(true, Ordering::AcqRel) {
+                    tracing::warn!("glass: {e:#}; the dock keeps the CSS tint");
+                }
             }
-        );
+            (_, Some(d)) => tracing::warn!("glass: {e:#}; using the CSS tint, retrying in {} ms", d.as_millis()),
+            (_, None) => tracing::warn!("glass: {e:#}; giving up until the display, style, session or power changes"),
+        }
     }
 }
 
@@ -497,23 +586,25 @@ pub fn start(dock: HWND, monitor: HMONITOR) -> anyhow::Result<GlassHandle> {
         wake: Condvar::new(),
         gpu: Mutex::new(None),
         need_src: AtomicBool::new(true),
-        rebuild_asked: AtomicBool::new(false),
+        mismatch_reported: AtomicBool::new(false),
     });
     let worker = Worker {
         dock: dock.0 as isize,
         shared: shared.clone(),
-        on_frame: frame_callback(shared.clone()),
         sched: GlassScheduler::new(POLICY),
+        recovery: Recovery::new(),
+        generation: 0,
         built: None,
         capture: None,
+        watch: None,
         paused: false,
         frozen: false,
         presented: false,
+        withdrew: false,
         tiles: Vec::new(),
         tint: Tint::GLASS,
         deadline: None,
         rebuild_at: None,
-        failures: 0,
         urgent: false,
     };
     let _ = monitor; // the worker re-reads the dock's monitor at every build
@@ -554,9 +645,9 @@ fn exclude(dock: HWND, on: bool) {
 
 static EMITTER: OnceLock<ChangeEmitter<GlassState>> = OnceLock::new();
 
-fn emit(active: bool) {
+fn emit_state(state: GlassState) {
     if let Some(e) = EMITTER.get() {
-        e.emit(GlassState { active });
+        e.emit(state);
     }
 }
 
@@ -634,9 +725,14 @@ fn controller() -> MutexGuard<'static, Controller> {
 }
 
 /// Starts or stops the glass to match the style and the screenshot setting.
+/// Serializes [`reconcile`] across its stop and start, so a stopping worker's last
+/// `WDA_NONE` can't land after a new worker's exclusion (M4). Never taken by the dock subclass.
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
 fn reconcile() {
+    let _lifecycle = LIFECYCLE.lock().unwrap_or_else(PoisonError::into_inner);
     let mut c = controller();
-    let want = c.ready && wanted(c.style, c.in_screenshots);
+    let want = c.ready && wanted(c.style, c.in_screenshots) && !UNSUPPORTED.load(Ordering::Acquire);
     if want && c.handle.is_none() {
         let dock = dock_window::hwnd();
         if dock.is_invalid() {
@@ -658,7 +754,13 @@ fn reconcile() {
             Err(e) => tracing::warn!("glass: can't start ({e:#}); using the CSS tint"),
         }
     } else if !want && c.handle.is_some() {
-        let why = if c.style != DockStyle::Glass { format!("for the {:?} style", c.style) } else { "to show the dock in screenshots".into() };
+        let why = if c.style != DockStyle::Glass {
+            format!("for the {:?} style", c.style)
+        } else if c.in_screenshots {
+            "to show the dock in screenshots".into()
+        } else {
+            "for good (no dirty regions)".into()
+        };
         let handle = c.handle.take();
         drop(c);
         tracing::info!("glass: stopped {why}");
@@ -686,19 +788,26 @@ fn set_paused(reason: u8, on: bool) {
 /// and display changes from then on.
 pub fn setup(app: &AppHandle) {
     let _ = EMITTER.set(ChangeEmitter::new(app.clone(), EVENT, app.state::<SnapshotStore>().inner().clone()));
-    emit(false);
-    {
+    emit_state(GlassState::INACTIVE);
+    // Subscribe before reading the config, so no change falls in between (M10).
+    let styles = appearance::subscribe();
+    let shell = msgwindow::subscribe();
+    // The config lock is released before the controller is taken: the controller stays a leaf
+    // lock (the dock subclass takes it on the UI thread).
+    let (style, in_screenshots) = {
         let cfg = app.state::<Mutex<Config>>();
         let cfg = cfg.lock().unwrap_or_else(PoisonError::into_inner);
+        (cfg.style, cfg.glass_in_screenshots)
+    };
+    {
         let mut c = controller();
         c.ready = true;
-        c.style = cfg.style;
-        c.in_screenshots = cfg.glass_in_screenshots;
+        c.style = style;
+        c.in_screenshots = in_screenshots;
     }
     reconcile();
     #[cfg(debug_assertions)]
     spawn_freeze_window();
-    let styles = appearance::subscribe();
     let spawned = std::thread::Builder::new().name("glass-style".into()).spawn(move || {
         for a in styles {
             if std::mem::replace(&mut controller().style, a.style) != a.style {
@@ -709,7 +818,6 @@ pub fn setup(app: &AppHandle) {
     if let Err(e) = spawned {
         tracing::warn!("glass: no style listener: {e}");
     }
-    let shell = msgwindow::subscribe();
     let spawned = std::thread::Builder::new().name("glass-shell".into()).spawn(move || {
         for msg in shell {
             match shell_effect(&msg) {
@@ -881,15 +989,22 @@ mod tests {
     }
 
     #[test]
-    fn failures_retry_three_times_then_wait_for_an_event() {
-        assert_eq!(retry_delay(1), Some(Duration::from_secs(1)));
-        assert_eq!(retry_delay(2), Some(Duration::from_secs(5)));
-        assert_eq!(retry_delay(3), Some(Duration::from_secs(30)));
-        assert_eq!(retry_delay(4), None);
+    fn failures_are_classified_for_the_backoff() {
+        assert_eq!(failure_kind(&anyhow::Error::new(NoDirtyRegions).context("starting the capture")), Failure::Unsupported);
+        let lost = anyhow::Error::from(windows::core::Error::from(DXGI_ERROR_DEVICE_REMOVED));
+        assert_eq!(failure_kind(&lost.context("the GPU signalled device removal")), Failure::DeviceLost);
+        assert_eq!(failure_kind(&anyhow!("the capture's frames don't match the monitor's size")), Failure::Other);
     }
 
     #[test]
-    fn glass_state_is_active_in_json() {
-        assert_eq!(serde_json::to_value(GlassState { active: true }).unwrap(), serde_json::json!({ "active": true }));
+    fn glass_state_carries_the_presented_size_in_css_px() {
+        assert_eq!(
+            serde_json::to_value(GlassState::INACTIVE).unwrap(),
+            serde_json::json!({ "active": false, "width": 0.0, "height": 0.0 })
+        );
+        // A 1500 × 90 px dock window at 150 %.
+        let s = GlassState::presented(Rect { left: 210, top: 981, right: 1710, bottom: 1071 }, 1.5);
+        assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!({ "active": true, "width": 1000.0, "height": 60.0 }));
+        assert_eq!(GlassState::presented(Rect { left: 0, top: 0, right: 1235, bottom: 60 }, 1.25).width, 988.0);
     }
 }

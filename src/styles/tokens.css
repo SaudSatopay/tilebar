@@ -9,6 +9,8 @@
   /* Glass v1: flat tint, no blur (spec §6, §14). 0.40 matches the reference's darkening between
      tiles; text sits on tiles, whose fill brings the total behind text to ~0.53 (≈ 0.47 + 0.14). */
   --dock-bg: rgb(14 28 32 / 0.40);
+  /* The same tint, for where the refracting glass hasn't drawn yet (themes.css). */
+  --dock-tint: rgb(14 28 32 / 0.40);
   --dock-rim: rgb(255 255 255 / 0.07);
   /* Popover glass: the dock's tint, darker and more opaque, since the popover floats over any
      window (on a light one the dock's tint went mid-grey). Over white it is ~rgb(50 62 65):

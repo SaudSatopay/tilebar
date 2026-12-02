@@ -65,21 +65,35 @@ function GlassProbe() {
 
 test('useGlassActive follows dock:glass and marks <html> data-glass="on" only while active', async () => {
   mockIPC(
-    (cmd, args) => (cmd === 'snapshot' && (args as { event: string }).event === 'dock:glass' ? { active: true } : null),
+    (cmd, args) =>
+      cmd === 'snapshot' && (args as { event: string }).event === 'dock:glass'
+        ? { active: true, width: 1234, height: 60 }
+        : null,
     { shouldMockEvents: true },
   );
+  const html = document.documentElement;
   const { unmount } = render(createElement(GlassProbe));
   await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('glass'));
-  expect(document.documentElement.dataset.glass).toBe('on');
+  expect(html.dataset.glass).toBe('on');
+  // The size the glass last presented at: the CSS tints whatever lies beyond it (a dock that just
+  // grew), so no frame shows neither glass nor tint.
+  expect(html.style.getPropertyValue('--glass-width')).toBe('1234px');
+  expect(html.style.getPropertyValue('--glass-height')).toBe('60px');
+
+  // The glass presented at the dock's new width.
+  await act(() => emit('dock:glass', { active: true, width: 1280.5, height: 60 }));
+  await waitFor(() => expect(html.style.getPropertyValue('--glass-width')).toBe('1280.5px'));
 
   // Any fallback (a failure, a Solid style, screenshots on) brings the CSS tint back.
-  await act(() => emit('dock:glass', { active: false }));
+  await act(() => emit('dock:glass', { active: false, width: 0, height: 0 }));
   await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('tint'));
-  expect(document.documentElement.dataset.glass).toBeUndefined();
+  expect(html.dataset.glass).toBeUndefined();
+  expect(html.style.getPropertyValue('--glass-width')).toBe('');
 
-  await act(() => emit('dock:glass', { active: true }));
-  await waitFor(() => expect(document.documentElement.dataset.glass).toBe('on'));
+  await act(() => emit('dock:glass', { active: true, width: 1234, height: 60 }));
+  await waitFor(() => expect(html.dataset.glass).toBe('on'));
   // Leaving (the dock unmounting) never leaves the tint switched off.
   unmount();
-  expect(document.documentElement.dataset.glass).toBeUndefined();
+  expect(html.dataset.glass).toBeUndefined();
+  expect(html.style.getPropertyValue('--glass-height')).toBe('');
 });

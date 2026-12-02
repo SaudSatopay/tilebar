@@ -13,7 +13,9 @@ pub enum Policy {
     #[cfg_attr(not(test), expect(dead_code, reason = "Task B1 chose Hold; Live waits for a fix of the Present stall"))]
     Live,
     /// Hold the last image while the backdrop moves. Render once it has been still for
-    /// [`HOLD_STILL`], and at most every [`HOLD_MAX_INTERVAL`] while it never settles.
+    /// [`HOLD_STILL`], or every [`HOLD_MAX_INTERVAL`] while it never settles; and never two
+    /// renders closer than [`HOLD_MAX_INTERVAL`], the settle render included (controller ruling,
+    /// fix round 1: a caret blinking near the dock settles every 530 ms).
     Hold,
 }
 
@@ -26,7 +28,7 @@ pub const POLICY: Policy = Policy::Hold;
 pub const LIVE_CAP: Duration = Duration::from_millis(33);
 /// [`Policy::Hold`]: how long the backdrop must stay unchanged before the glass re-renders.
 pub const HOLD_STILL: Duration = Duration::from_millis(150);
-/// [`Policy::Hold`]: the most often it renders while the backdrop never settles.
+/// [`Policy::Hold`]: the shortest gap between two renders, whether the backdrop settles or not.
 pub const HOLD_MAX_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the glass thread does next.
@@ -66,7 +68,7 @@ impl GlassScheduler {
         if self.failed || !touches {
             return Action::Nothing;
         }
-        let since = *self.dirty_since.get_or_insert(now);
+        self.dirty_since.get_or_insert(now);
         self.last_change = Some(now);
         match self.policy {
             Policy::Live => match self.last_render {
@@ -75,16 +77,28 @@ impl GlassScheduler {
                 }
                 _ => self.render(now),
             },
-            Policy::Hold => {
-                // Never settling: one render per interval, counted from the last render, or from
-                // the start of this change if that came later.
-                let from = self.last_render.map_or(since, |t| t.max(since));
-                if now.saturating_duration_since(from) >= HOLD_MAX_INTERVAL {
-                    self.render(now)
-                } else {
-                    Action::ArmTimer(HOLD_STILL)
-                }
-            }
+            Policy::Hold => self.hold(now),
+        }
+    }
+
+    /// [`Policy::Hold`]: when the pending change is due. The settle render comes [`HOLD_STILL`]
+    /// after the last change; while the backdrop never settles, one comes every
+    /// [`HOLD_MAX_INTERVAL`] from the last render (or from the start of the change, if later);
+    /// and no render comes within [`HOLD_MAX_INTERVAL`] of the last one.
+    fn hold_due(&self) -> Option<Instant> {
+        let since = self.dirty_since?;
+        let last_change = self.last_change.unwrap_or(since);
+        let never_settles = self.last_render.map_or(since, |t| t.max(since)) + HOLD_MAX_INTERVAL;
+        let settled = last_change + HOLD_STILL;
+        let settled = self.last_render.map_or(settled, |t| settled.max(t + HOLD_MAX_INTERVAL));
+        Some(settled.min(never_settles))
+    }
+
+    fn hold(&mut self, now: Instant) -> Action {
+        match self.hold_due() {
+            None => Action::Nothing,
+            Some(due) if now >= due => self.render(now),
+            Some(due) => Action::ArmTimer(due - now),
         }
     }
 
@@ -98,10 +112,7 @@ impl GlassScheduler {
                 let gap = self.last_render.map_or(LIVE_CAP, |t| now.saturating_duration_since(t));
                 if gap >= LIVE_CAP { self.render(now) } else { Action::ArmTimer(LIVE_CAP - gap) }
             }
-            Policy::Hold => {
-                let still = self.last_change.map_or(HOLD_STILL, |t| now.saturating_duration_since(t));
-                if still >= HOLD_STILL { self.render(now) } else { Action::ArmTimer(HOLD_STILL - still) }
-            }
+            Policy::Hold => self.hold(now),
         }
     }
 
@@ -119,10 +130,89 @@ impl GlassScheduler {
         Action::Resume
     }
 
+    /// A render done outside this policy (a build's first frame, a dock resize). It counts toward
+    /// the cap, but the backdrop change it didn't show stays pending.
+    pub fn note_render(&mut self, now: Instant) {
+        self.last_render = Some(now);
+    }
+
     fn render(&mut self, now: Instant) -> Action {
         self.last_render = Some(now);
         self.dirty_since = None;
         Action::Render
+    }
+}
+
+/// Why the glass failed, for [`Recovery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The GPU went away (device removed or reset, a TDR).
+    DeviceLost,
+    /// The capture can't report dirty regions on this Windows build. The glass would render on
+    /// every change, so it never runs.
+    Unsupported,
+    /// Anything else: a call failed, or the capture's size doesn't match the monitor.
+    Other,
+}
+
+/// How long the glass must run after presenting before a failure counts as a new episode.
+pub const STABLE_RUN: Duration = Duration::from_secs(30);
+/// The waits before the 1st, 2nd and 3rd rebuild of an episode; after that it gives up.
+pub const RETRY_LADDER: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(5), Duration::from_secs(30)];
+
+/// When the glass rebuilds after failures (fix round 1, I4): after [`RETRY_LADDER`]'s waits, then
+/// it gives up and stays on the tint until a display, style, lock or power change. A rebuild that
+/// presents doesn't reset the ladder (a persistent fault would loop); only running for
+/// [`STABLE_RUN`] does. [`Failure::Unsupported`] gives up at once, for good.
+#[derive(Debug, Default)]
+pub struct Recovery {
+    failures: u32,
+    presented_at: Option<Instant>,
+    gave_up: bool,
+    unsupported: bool,
+}
+
+impl Recovery {
+    pub fn new() -> Self {
+        Recovery::default()
+    }
+
+    /// The current build presented its first frame at `now`.
+    pub fn on_presented(&mut self, now: Instant) {
+        self.presented_at = Some(now);
+    }
+
+    /// The glass failed at `now`. Returns how long to wait before rebuilding, or `None`: stay on
+    /// the tint until [`on_external`](Self::on_external) says otherwise.
+    pub fn on_failure(&mut self, now: Instant, kind: Failure) -> Option<Duration> {
+        if kind == Failure::Unsupported {
+            self.unsupported = true;
+            self.gave_up = true;
+            return None;
+        }
+        if self.presented_at.take().is_some_and(|t| now.saturating_duration_since(t) >= STABLE_RUN) {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        let delay = RETRY_LADDER.get(self.failures as usize - 1).copied();
+        self.gave_up = delay.is_none();
+        delay
+    }
+
+    /// A display, style, lock or power change: whether to rebuild now.
+    pub fn on_external(&mut self) -> bool {
+        if self.unsupported {
+            return false;
+        }
+        if self.gave_up {
+            self.gave_up = false;
+            self.failures = 0;
+        }
+        true
+    }
+
+    pub fn gave_up(&self) -> bool {
+        self.gave_up
     }
 }
 
@@ -210,8 +300,114 @@ mod tests {
         for pair in moving.windows(2) {
             assert!(pair[1] - pair[0] >= HOLD_MAX_INTERVAL, "renders too close: {renders:?}");
         }
-        // Once it stops: one more, 150 ms after the last change.
-        assert_eq!(settled, vec![last_frame + HOLD_STILL]);
+        // Once it stops: one more, 150 ms after the last change but never within 1 s of the last
+        // render (the cap holds for the settle render too).
+        assert_eq!(settled, vec![(last_frame + HOLD_STILL).max(*moving.last().unwrap() + HOLD_MAX_INTERVAL)]);
+    }
+
+    #[test]
+    fn hold_caps_settled_renders_at_one_per_second() {
+        let mut s = GlassScheduler::new(Policy::Hold);
+        let t0 = Instant::now();
+        // A caret blinking near the dock: a change every 530 ms, each followed by 150 ms of
+        // stillness. Uncapped, that rendered every 530 ms (~0.4 % of total CPU).
+        let renders = drive(&mut s, t0, 530 * MS, 10_000 * MS);
+        for pair in renders.windows(2) {
+            assert!(pair[1] - pair[0] >= HOLD_MAX_INTERVAL, "renders closer than 1 s: {renders:?}");
+        }
+        assert!(renders.len() <= 10, "{} renders in 10 s: {renders:?}", renders.len());
+        // The last change (at 9540 ms) is shown by the last render.
+        assert!(*renders.last().unwrap() >= 9540 * MS + HOLD_STILL, "{renders:?}");
+    }
+
+    #[test]
+    fn hold_trailing_render_after_last_change() {
+        let mut s = GlassScheduler::new(Policy::Hold);
+        let t0 = Instant::now();
+        assert_eq!(s.on_frame(t0, true), Action::ArmTimer(HOLD_STILL));
+        assert_eq!(s.on_tick(t0 + 150 * MS), Action::Render);
+        // Another change 400 ms in: still after 150 ms, but the cap holds it to 1 s after the
+        // last render.
+        assert_eq!(s.on_frame(t0 + 400 * MS, true), Action::ArmTimer(750 * MS));
+        assert_eq!(s.on_tick(t0 + 1150 * MS), Action::Render);
+        // Truly settled: nothing more.
+        assert_eq!(s.on_tick(t0 + 3000 * MS), Action::Nothing);
+        // A change long after the last render renders 150 ms after it, as before.
+        assert_eq!(s.on_frame(t0 + 5000 * MS, true), Action::ArmTimer(HOLD_STILL));
+        assert_eq!(s.on_tick(t0 + 5150 * MS), Action::Render);
+    }
+
+    #[test]
+    fn an_out_of_band_render_counts_toward_the_cap() {
+        let mut s = GlassScheduler::new(Policy::Hold);
+        let t0 = Instant::now();
+        // A dock resize rendered the last crop at t0; a change right after waits for the cap.
+        s.note_render(t0);
+        assert_eq!(s.on_frame(t0 + 100 * MS, true), Action::ArmTimer(900 * MS));
+        assert_eq!(s.on_tick(t0 + 1000 * MS), Action::Render);
+    }
+
+    #[test]
+    fn device_removed_signal_falls_back_then_recreates() {
+        let mut s = GlassScheduler::new(POLICY);
+        let mut r = Recovery::new();
+        let t0 = Instant::now();
+        // Running and presented; then a TDR at rest signals device removal, with no render.
+        r.on_presented(t0);
+        assert!(matches!(s.on_frame(t0 + 10 * MS, true), Action::ArmTimer(_)));
+        assert_eq!(s.on_failure(), Action::FallBackToTint, "the tint comes back at once");
+        assert_eq!(r.on_failure(t0 + 20 * MS, Failure::DeviceLost), Some(RETRY_LADDER[0]));
+        assert_eq!(s.on_tick(t0 + 500 * MS), Action::Nothing, "nothing renders while failed");
+        // The rebuild after the backoff resumes the glass.
+        assert_eq!(s.on_recreated(), Action::Resume);
+        let t1 = t0 + 20 * MS + RETRY_LADDER[0];
+        let mut a = s.on_frame(t1, true);
+        if let Action::ArmTimer(d) = a {
+            a = s.on_tick(t1 + d);
+        }
+        assert_eq!(a, Action::Render);
+    }
+
+    #[test]
+    fn recreate_loop_backs_off_and_gives_up() {
+        let mut r = Recovery::new();
+        let mut t = Instant::now();
+        // Each rebuild presents, then fails again 2 s later (a persistent size mismatch, a
+        // flapping device): a successful rebuild does not reset the ladder.
+        for expected in [Some(RETRY_LADDER[0]), Some(RETRY_LADDER[1]), Some(RETRY_LADDER[2]), None] {
+            r.on_presented(t);
+            t += 2000 * MS;
+            assert_eq!(r.on_failure(t, Failure::Other), expected);
+            t += expected.unwrap_or(Duration::ZERO);
+        }
+        assert!(r.gave_up());
+        // Given up: stays on the tint until a display, style or lock change starts a new ladder.
+        assert!(r.on_external());
+        assert!(!r.gave_up());
+        assert_eq!(r.on_failure(t, Failure::Other), Some(RETRY_LADDER[0]));
+        // A stable run starts a new episode.
+        r.on_presented(t + RETRY_LADDER[0]);
+        let later = t + RETRY_LADDER[0] + STABLE_RUN;
+        assert_eq!(r.on_failure(later, Failure::DeviceLost), Some(RETRY_LADDER[0]));
+        // Mid-ladder, an external change rebuilds at once without resetting the ladder.
+        assert!(r.on_external());
+        assert_eq!(r.on_failure(later + 100 * MS, Failure::Other), Some(RETRY_LADDER[1]));
+    }
+
+    #[test]
+    fn no_dirty_regions_means_tint() {
+        use super::super::capture::{require_dirty_regions, NoDirtyRegions};
+        // The capture refuses to start without dirty regions …
+        assert!(require_dirty_regions(Ok(())).is_ok());
+        let refused = windows::core::Error::from(windows::core::HRESULT(0x8000_4001_u32 as i32));
+        assert!(matches!(require_dirty_regions(Err(refused)), Err(NoDirtyRegions)));
+        // … and the glass gives up at once, with no retries, and no external change revives it:
+        // it would render on every change.
+        let mut r = Recovery::new();
+        let t0 = Instant::now();
+        assert_eq!(r.on_failure(t0, Failure::Unsupported), None);
+        assert!(r.gave_up());
+        assert!(!r.on_external());
     }
 
     #[test]

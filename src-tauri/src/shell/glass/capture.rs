@@ -31,6 +31,25 @@ pub fn frame_touches_dock(dirty: &[Rect], dock: Rect, margin: i32) -> bool {
     dirty.iter().any(|r| !inside(r, &dock) && intersects(r, &near))
 }
 
+/// The capture can't report dirty regions on this Windows build (fix round 1, I3). Without them
+/// every frame would count as a change and the dock's own presents would feed a render loop, so
+/// the glass doesn't run: the worker falls back to the tint for good.
+#[derive(Debug)]
+pub struct NoDirtyRegions;
+
+impl std::fmt::Display for NoDirtyRegions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the capture can't report dirty regions on this Windows build")
+    }
+}
+
+impl std::error::Error for NoDirtyRegions {}
+
+/// The result of asking the session for dirty regions (`SetDirtyRegionMode(ReportOnly)`).
+pub fn require_dirty_regions(set: windows::core::Result<()>) -> Result<(), NoDirtyRegions> {
+    set.map_err(|_| NoDirtyRegions)
+}
+
 fn inside(r: &Rect, outer: &Rect) -> bool {
     r.left >= outer.left && r.top >= outer.top && r.right <= outer.right && r.bottom <= outer.bottom
 }
@@ -50,9 +69,9 @@ pub struct Capture {
 unsafe impl Send for Capture {}
 
 /// What the `FrameArrived` callback hands on: the monitor-sized frame texture, the frame's content
-/// size, and its dirty rects (`None` when this Windows build can't report them: then every frame
-/// counts as touching).
-pub type OnFrame = dyn Fn(&ID3D11Texture2D, (i32, i32), Option<&[Rect]>) + Send + Sync;
+/// size, and its dirty rects (monitor-relative). A frame whose dirty rects can't be read is
+/// dropped; a session that can't report them never starts ([`NoDirtyRegions`]).
+pub type OnFrame = dyn Fn(&ID3D11Texture2D, (i32, i32), &[Rect]) + Send + Sync;
 
 impl Capture {
     /// Starts capturing `monitor` with frames on `dev`: 2 free-threaded buffers, no cursor, no
@@ -70,15 +89,11 @@ impl Capture {
             if let Err(e) = session.SetIsCursorCaptureEnabled(false) {
                 tracing::warn!("glass: IsCursorCaptureEnabled(false) failed: {e}");
             }
-            if let Err(e) = session.SetIsBorderRequired(false) {
-                tracing::warn!("glass: IsBorderRequired(false) failed: {e}");
-            }
-            // Newer WGC (Insider 26300 has it). Without it every frame counts as touching, and the
-            // hold rule caps the renders.
-            let dirty = session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly).is_ok();
-            if !dirty {
-                tracing::warn!("glass: no dirty regions on this Windows build; every frame counts as a change");
-            }
+            // Otherwise a yellow border would sit round the monitor for as long as the glass runs.
+            session.SetIsBorderRequired(false).context("the capture border can't be turned off")?;
+            // Newer WGC (Insider 26300 has it). Without dirty regions the dock's own presents would
+            // count as changes and feed a render loop: no glass at all (fix round 1, I3).
+            require_dirty_regions(session.SetDirtyRegionMode(GraphicsCaptureDirtyRegionMode::ReportOnly))?;
             // Reused for every frame, so the callback allocates nothing once warm.
             let rects: Mutex<Vec<Rect>> = Mutex::new(Vec::with_capacity(32));
             let token = pool.FrameArrived(&TypedEventHandler::new(
@@ -87,18 +102,16 @@ impl Capture {
                     let frame = pool.TryGetNextFrame()?;
                     let content = frame.ContentSize()?;
                     let tex: ID3D11Texture2D = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()?;
-                    if dirty {
-                        let mut buf = rects.lock().unwrap_or_else(PoisonError::into_inner);
-                        buf.clear();
-                        let regions = frame.DirtyRegions()?;
-                        for i in 0..regions.Size()? {
-                            let r = regions.GetAt(i)?;
-                            buf.push(Rect { left: r.X, top: r.Y, right: r.X + r.Width, bottom: r.Y + r.Height });
-                        }
-                        on_frame(&tex, (content.Width, content.Height), Some(&buf));
-                    } else {
-                        on_frame(&tex, (content.Width, content.Height), None);
+                    let mut buf = rects.lock().unwrap_or_else(PoisonError::into_inner);
+                    buf.clear();
+                    // A frame whose rects can't be read is dropped (the `?`), never counted as a change.
+                    let regions = frame.DirtyRegions()?;
+                    for i in 0..regions.Size()? {
+                        let r = regions.GetAt(i)?;
+                        buf.push(Rect { left: r.X, top: r.Y, right: r.X + r.Width, bottom: r.Y + r.Height });
                     }
+                    on_frame(&tex, (content.Width, content.Height), &buf);
+                    drop(buf);
                     frame.Close()?;
                     Ok(())
                 },

@@ -7,9 +7,14 @@
 //! Not thread-safe by itself: the glass module keeps it behind a mutex. The device is
 //! multithread-protected because the capture callback copies crops on another thread.
 
+use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
+
 use anyhow::{anyhow, Context};
-use windows::core::{Interface, PCSTR};
-use windows::Win32::Foundation::{HMODULE, HWND, RECT};
+use windows::core::{Interface, BOOL, PCSTR, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, INVALID_HANDLE_VALUE, RECT};
+use windows::Win32::System::Threading::{RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE, WT_EXECUTEONLYONCE};
 use windows::Win32::Graphics::Direct3D::Fxc::{D3DCompile, D3DCOMPILE_OPTIMIZATION_LEVEL3};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D11::*;
@@ -124,6 +129,27 @@ impl Geometry {
     }
 }
 
+/// The swap chain's buffer size for `geom`: the monitor's width (no dock can be wider) and twice
+/// the dock's height, so width changes, and most size changes, never resize the buffers. A
+/// resize would leave the visual with no defined content until the next `Present` (≈ 50 ms).
+pub fn swap_alloc(geom: &Geometry) -> (u32, u32) {
+    let (w, h) = geom.dock_size();
+    ((geom.monitor_size.0.max(1) as u32).max(w), h.max(1) * 2)
+}
+
+/// The new buffer size if a dock at `geom` no longer fits buffers of `alloc`, else `None`.
+pub fn needs_buffer_resize(alloc: (u32, u32), geom: &Geometry) -> Option<(u32, u32)> {
+    let (w, h) = geom.dock_size();
+    (w > alloc.0 || h > alloc.1).then(|| swap_alloc(geom))
+}
+
+/// Where the dock's (0, 0) falls in a crop taken for `crop` (crop px), for a dock now at `geom`.
+/// Equal geometries give the margin; after a resize the last crop still maps onto the new dock
+/// (re-centred), and the shader clamps whatever it doesn't cover.
+pub fn crop_offset(geom: &Geometry, crop: &Geometry) -> [f32; 2] {
+    [(geom.dock.left - crop.want.left) as f32, (geom.dock.top - crop.want.top) as f32]
+}
+
 /// Whether `e` means the GPU went away (driver update, reset, TDR): rebuild everything.
 pub fn is_device_lost(e: &anyhow::Error) -> bool {
     e.downcast_ref::<windows::core::Error>()
@@ -199,6 +225,24 @@ fn compile(entry: &str, target: &str) -> anyhow::Result<Vec<u8>> {
         return Err(anyhow!("compiling {entry}: {x} {msg}"));
     }
     Ok(blob_bytes(&code.context("no shader code")?))
+}
+
+/// The compiled shaders. They don't depend on the device, so every rebuild reuses them (≈ 30 ms of
+/// CPU saved per rebuild). A compile error is permanent (the source is fixed), so it is cached too.
+struct ShaderCode {
+    vs: Vec<u8>,
+    blur: Vec<u8>,
+    fin: Vec<u8>,
+}
+
+fn shader_code() -> anyhow::Result<&'static ShaderCode> {
+    static CODE: OnceLock<Result<ShaderCode, String>> = OnceLock::new();
+    CODE.get_or_init(|| {
+        let c = |entry, target| compile(entry, target).map_err(|e| format!("{e:#}"));
+        Ok(ShaderCode { vs: c("vs_main", "vs_5_0")?, blur: c("ps_blur", "ps_5_0")?, fin: c("ps_final", "ps_5_0")? })
+    })
+    .as_ref()
+    .map_err(|e| anyhow!("{e}"))
 }
 
 /// The shader's constants (`cbuffer P` in shader.hlsl; 16-byte rows).
@@ -295,26 +339,35 @@ pub struct Renderer {
     dcomp: IDCompositionDevice,
     target: IDCompositionTarget,
     _visual: IDCompositionVisual,
+    /// The dock's current place.
     geom: Geometry,
-    /// A crop has been copied since the last (re)size.
+    /// The place the crop in `crop` was taken for; after a resize it differs from `geom` until the
+    /// next copy, and `render` maps it onto the new dock ([`crop_offset`]).
+    crop_geom: Geometry,
+    /// The swap chain's buffer size ([`swap_alloc`]).
+    alloc: (u32, u32),
+    /// A crop has been copied since the build.
     have_src: bool,
+    /// The build this renderer belongs to: a capture callback of an older build must not touch it.
+    generation: u64,
 }
 
-// SAFETY: the COM objects are free-threaded (the device is multithread-protected, DComp and DXGI
-// objects are agile), and the glass module only touches the renderer under its mutex.
+// SAFETY: the renderer moves between threads only inside the glass module's mutex. Every DComp and
+// swap-chain call (`new`, `resize`, `render`, `drop`) runs on the glass worker thread; the capture
+// thread only calls `copy_crop`, which uses the immediate context (multithread-protected) and may
+// create crop textures on the device (free-threaded).
 unsafe impl Send for Renderer {}
 
 impl Renderer {
     /// Builds the device-side objects and attaches an (empty, transparent) glass visual to `dock`.
-    pub fn new(dev: ID3D11Device, ctx: ID3D11DeviceContext, dock: HWND, geom: Geometry) -> anyhow::Result<Renderer> {
+    /// `generation` identifies the build.
+    pub fn new(dev: ID3D11Device, ctx: ID3D11DeviceContext, dock: HWND, geom: Geometry, generation: u64) -> anyhow::Result<Renderer> {
+        let code = shader_code()?;
         unsafe {
-            let vs_code = compile("vs_main", "vs_5_0")?;
-            let blur_code = compile("ps_blur", "ps_5_0")?;
-            let final_code = compile("ps_final", "ps_5_0")?;
             let (mut vs, mut ps_blur, mut ps_final) = (None, None, None);
-            dev.CreateVertexShader(&vs_code, None, Some(&mut vs))?;
-            dev.CreatePixelShader(&blur_code, None, Some(&mut ps_blur))?;
-            dev.CreatePixelShader(&final_code, None, Some(&mut ps_final))?;
+            dev.CreateVertexShader(&code.vs, None, Some(&mut vs))?;
+            dev.CreatePixelShader(&code.blur, None, Some(&mut ps_blur))?;
+            dev.CreatePixelShader(&code.fin, None, Some(&mut ps_final))?;
             let sd = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -341,7 +394,8 @@ impl Renderer {
             dev.CreateBuffer(&bd, None, Some(&mut cb))?;
             let crop = CropTextures::new(&dev, geom.crop_size())?;
 
-            let (w, h) = geom.dock_size();
+            let alloc = swap_alloc(&geom);
+            let (w, h) = alloc;
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
@@ -380,7 +434,10 @@ impl Renderer {
                 target,
                 _visual: visual,
                 geom,
+                crop_geom: geom,
+                alloc,
                 have_src: false,
+                generation,
             };
             r.back_rtv = Some(r.make_back_rtv()?);
             Ok(r)
@@ -400,38 +457,44 @@ impl Renderer {
         self.geom
     }
 
-    /// Whether a crop has been copied since the last (re)size: the glass can render.
+    /// Whether a crop has been copied since the build: the glass can render.
     pub fn has_crop(&self) -> bool {
         self.have_src
     }
 
-    /// Follows the dock to `geom`. A new size resizes the swap chain and the crop textures, and
-    /// needs a fresh crop before the next render.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Follows the dock to `geom` (fix round 1, I5). The swap chain's buffers are monitor-wide
+    /// ([`swap_alloc`]), so a width change keeps them and whatever they show; only a dock that
+    /// outgrows them reallocates. The last crop stays usable: the next `render` maps it onto the
+    /// new place, so a resize can re-render at once, before a fresh crop arrives.
     pub fn resize(&mut self, geom: Geometry) -> anyhow::Result<()> {
         if geom == self.geom {
             return Ok(());
         }
-        if geom.crop_size() != self.geom.crop_size() {
-            self.crop = CropTextures::new(&self.dev, geom.crop_size())?;
-        }
-        if geom.dock_size() != self.geom.dock_size() {
-            let (w, h) = geom.dock_size();
+        if let Some((w, h)) = needs_buffer_resize(self.alloc, &geom) {
             self.back_rtv = None;
             unsafe {
                 self.ctx.OMSetRenderTargets(None, None);
                 self.ctx.Flush();
                 self.swap.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0)).context("ResizeBuffers")?;
             }
+            self.alloc = (w, h);
             self.back_rtv = Some(self.make_back_rtv()?);
         }
         self.geom = geom;
-        self.have_src = false;
         Ok(())
     }
 
     /// Copies the dock's margin crop out of a capture frame (`frame`, monitor-sized). Called on
-    /// the capture callback thread; queues GPU work only.
-    pub fn copy_crop(&mut self, frame: &ID3D11Texture2D) {
+    /// the capture callback thread; queues GPU work only, except after a resize that changed the
+    /// crop's size, when it recreates the crop textures first.
+    pub fn copy_crop(&mut self, frame: &ID3D11Texture2D) -> anyhow::Result<()> {
+        if self.crop_geom.crop_size() != self.geom.crop_size() {
+            self.crop = CropTextures::new(&self.dev, self.geom.crop_size())?;
+        }
         let (c, w) = (self.geom.clip, self.geom.want);
         let b = D3D11_BOX { left: c.left as u32, top: c.top as u32, front: 0, right: c.right as u32, bottom: c.bottom as u32, back: 1 };
         unsafe {
@@ -446,20 +509,24 @@ impl Renderer {
                 Some(&b),
             );
         }
+        self.crop_geom = self.geom;
         self.have_src = true;
+        Ok(())
     }
 
     /// Renders the latest crop with `tint` and the `tiles` (dock-relative physical px) and
     /// presents it. Blocks ≈ 50 ms in `Present` while a capture session runs (Task B1).
     pub fn render(&mut self, tint: &Tint, tiles: &[Rect]) -> anyhow::Result<()> {
-        let (sw, sh) = self.geom.crop_size();
+        // The crop may predate a resize: sample it where it was taken (the shader clamps the rest).
+        let cg = self.crop_geom;
+        let (sw, sh) = cg.crop_size();
         let (dw, dh) = self.geom.dock_size();
         let k = (f64::from(dh) / KNOB_HEIGHT) as f32;
-        let (c, w) = (self.geom.clip, self.geom.want);
+        let (c, w) = (cg.clip, cg.want);
         let mut p = Params {
             src_size: [sw as f32, sh as f32],
             dock_size: [dw as f32, dh as f32],
-            margin: [self.geom.margin as f32; 2],
+            margin: crop_offset(&self.geom, &cg),
             valid: [(c.left - w.left) as f32, (c.top - w.top) as f32, (c.right - w.left) as f32, (c.bottom - w.top) as f32],
             tint: [tint.rgb[0], tint.rgb[1], tint.rgb[2], tint.alpha],
             radius: knob::RADIUS * k,
@@ -505,8 +572,12 @@ impl Renderer {
                     ctx.Draw(3, 0);
                 }
             }
-            // Pass 5: the glass, at dock size, into the back buffer.
+            // Pass 5: the glass, at dock size, into the (monitor-wide) back buffer, cleared first so
+            // everything past the dock stays transparent.
             ctx.PSSetShaderResources(0, Some(&[None]));
+            if let Some(rtv) = &self.back_rtv {
+                ctx.ClearRenderTargetView(rtv, &[0.0; 4]);
+            }
             ctx.OMSetRenderTargets(Some(&[self.back_rtv.clone()]), None);
             ctx.RSSetViewports(Some(&[viewport(dw, dh)]));
             ctx.PSSetShaderResources(0, Some(&[Some(t.blur_a.srv.clone()), Some(t.src.srv.clone()), Some(t.blur_b.srv.clone())]));
@@ -529,6 +600,88 @@ impl Drop for Renderer {
             let _ = self.dcomp.Commit();
             self.ctx.ClearState();
             self.ctx.Flush();
+        }
+    }
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    // windows-rs gates CreateEventW behind Win32_Security; this crate doesn't enable it.
+    fn CreateEventW(attributes: *const c_void, manual_reset: BOOL, initial_state: BOOL, name: PCWSTR) -> HANDLE;
+}
+
+type OnRemoved = Box<dyn Fn() + Send + Sync>;
+
+/// Pushes `on_removed` when the device is removed (a TDR, a driver update, a reset), whether or not
+/// anything renders (fix round 1, I2): `ID3D11Device4::RegisterDeviceRemovedEvent` plus a
+/// thread-pool wait on its event. No polling. Dropping it unregisters, waiting for a callback in
+/// flight.
+pub struct DeviceRemovedWatch {
+    dev: ID3D11Device4,
+    cookie: u32,
+    event: HANDLE,
+    wait: HANDLE,
+    callback: *mut OnRemoved,
+}
+
+// SAFETY: the handles and the boxed callback are owned by the watch; the thread-pool callback only
+// reads the box, which outlives it (Drop waits for it to finish before freeing).
+unsafe impl Send for DeviceRemovedWatch {}
+
+unsafe extern "system" fn on_device_removed(context: *mut c_void, _timed_out: bool) {
+    // SAFETY: `context` is the watch's boxed callback, alive until UnregisterWaitEx has returned.
+    let f = unsafe { &*(context as *const OnRemoved) };
+    if catch_unwind(AssertUnwindSafe(f)).is_err() {
+        tracing::error!("glass: the device-removed callback panicked");
+    }
+}
+
+impl DeviceRemovedWatch {
+    pub fn new(dev: &ID3D11Device, on_removed: OnRemoved) -> anyhow::Result<DeviceRemovedWatch> {
+        let dev: ID3D11Device4 = dev.cast().context("no ID3D11Device4")?;
+        // SAFETY: plain Win32 calls; every failure path releases what was created before it.
+        unsafe {
+            let event = CreateEventW(std::ptr::null(), false.into(), false.into(), PCWSTR::null());
+            if event.is_invalid() {
+                return Err(anyhow!("CreateEventW: {}", windows::core::Error::from_thread()));
+            }
+            let cookie = match dev.RegisterDeviceRemovedEvent(event) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = CloseHandle(event);
+                    return Err(anyhow!(e).context("RegisterDeviceRemovedEvent"));
+                }
+            };
+            let callback = Box::into_raw(Box::new(on_removed));
+            let mut wait = HANDLE::default();
+            let registered = RegisterWaitForSingleObject(
+                &mut wait,
+                event,
+                Some(on_device_removed),
+                Some(callback as *const c_void),
+                INFINITE,
+                WT_EXECUTEONLYONCE,
+            );
+            if let Err(e) = registered {
+                dev.UnregisterDeviceRemoved(cookie);
+                let _ = CloseHandle(event);
+                drop(Box::from_raw(callback));
+                return Err(anyhow!(e).context("RegisterWaitForSingleObject"));
+            }
+            Ok(DeviceRemovedWatch { dev, cookie, event, wait, callback })
+        }
+    }
+}
+
+impl Drop for DeviceRemovedWatch {
+    fn drop(&mut self) {
+        // SAFETY: INVALID_HANDLE_VALUE makes UnregisterWaitEx wait for a running callback, so the
+        // box is freed only once nothing can read it.
+        unsafe {
+            let _ = UnregisterWaitEx(self.wait, Some(INVALID_HANDLE_VALUE));
+            self.dev.UnregisterDeviceRemoved(self.cookie);
+            let _ = CloseHandle(self.event);
+            drop(Box::from_raw(self.callback));
         }
     }
 }
@@ -574,7 +727,45 @@ mod tests {
 
     #[test]
     fn the_constants_match_the_shader_layout() {
-        // 7 rows of 16 bytes, then 16 tile rects.
+        // 7 rows of 16 bytes, then 16 tile rects, in the order of `cbuffer P`.
         assert_eq!(size_of::<Params>(), 7 * 16 + MAX_TILES * 16);
+        assert_eq!(std::mem::offset_of!(Params, margin), 16);
+        assert_eq!(std::mem::offset_of!(Params, valid), 32);
+        assert_eq!(std::mem::offset_of!(Params, tint), 48);
+        assert_eq!(std::mem::offset_of!(Params, radius), 64);
+        assert_eq!(std::mem::offset_of!(Params, rim), 80);
+        assert_eq!(std::mem::offset_of!(Params, highlight), 96);
+        assert_eq!(std::mem::offset_of!(Params, tiles), 112);
+    }
+
+    /// The v1 dock at 100 %, and the same dock 46 px wider (an app opened), re-centred.
+    fn dock_at(left: i32, right: i32) -> Geometry {
+        Geometry::new(Rect { left, top: 1014, right, bottom: 1074 }, MONITOR).unwrap()
+    }
+
+    #[test]
+    fn a_width_change_keeps_the_swap_chain_buffers() {
+        let before = dock_at(260, 1660);
+        let alloc = swap_alloc(&before);
+        assert_eq!(alloc, (1920, 120));
+        // Wider, narrower, the widest a dock gets, and the S/L heights: no ResizeBuffers.
+        for g in [dock_at(237, 1683), dock_at(400, 1520), dock_at(16, 1904)] {
+            assert_eq!(needs_buffer_resize(alloc, &g), None);
+        }
+        let taller = Geometry::new(Rect { left: 260, top: 1004, right: 1660, bottom: 1074 }, MONITOR).unwrap();
+        assert_eq!(needs_buffer_resize(alloc, &taller), None);
+        // Only a dock more than twice as tall (a DPI jump without a rebuild) reallocates.
+        let huge = Geometry::new(Rect { left: 260, top: 940, right: 1660, bottom: 1074 }, MONITOR).unwrap();
+        assert_eq!(needs_buffer_resize(alloc, &huge), Some((1920, 268)));
+    }
+
+    #[test]
+    fn the_last_crop_maps_onto_the_resized_dock() {
+        let old = dock_at(260, 1660);
+        assert_eq!(crop_offset(&old, &old), [32.0, 32.0]);
+        // 46 px wider, re-centred 23 px to the left: the old crop starts 9 px left of it.
+        assert_eq!(crop_offset(&dock_at(237, 1683), &old), [9.0, 32.0]);
+        // Narrower: the old crop reaches further left.
+        assert_eq!(crop_offset(&dock_at(400, 1520), &old), [172.0, 32.0]);
     }
 }

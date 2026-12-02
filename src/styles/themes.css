@@ -1,10 +1,25 @@
 /* Styles (v2 spec §5.6): token sets that override tokens.css, switched by data-style on each
    window's <html> (src/lib/appearance.ts). Glass is the default and lives in tokens.css. */
 
-/* The refracting glass draws behind the dock (dock:glass active): the dock drops its CSS tint.
-   Any failure clears data-glass and the v1 tint is back (v2 spec §5.1 step 6). */
+/* The refracting glass draws behind the dock (dock:glass active): the dock drops its CSS tint,
+   but only where the glass has drawn. --glass-width/--glass-height are the size it last presented
+   at; when the dock grows, its content is laid out (and this tint shows past the old size) before
+   the window and the glass catch up, so no strip ever shows neither glass nor tint. Past the glass
+   the tint also covers its old rounded corner (up to --dock-radius back). In steady state both
+   layers start beyond the dock and paint nothing. Any failure clears data-glass and the whole v1
+   tint is back (v2 spec §5.1 step 6). */
 :root[data-glass="on"] {
-  --dock-bg: transparent;
+  --dock-bg:
+    linear-gradient(
+      to right,
+      transparent calc(var(--glass-width, 0px) - min(var(--dock-radius), max(0px, 100% - var(--glass-width, 0px)))),
+      var(--dock-tint) 0
+    ),
+    linear-gradient(
+      to bottom,
+      transparent calc(var(--glass-height, 0px) - min(var(--dock-radius), max(0px, 100% - var(--glass-height, 0px)))),
+      var(--dock-tint) 0
+    );
 }
 
 /* Solid black (v2 spec §5.6): opaque near-black dock and tiles, white text. No glass runs. */
@@ -13,6 +28,8 @@
   --dock-rim: rgb(255 255 255 / 0.08);
   --tile-fill: #18181a;
   --tile-border: rgb(255 255 255 / 0.06);
+  /* The Glass value (0.45) gives 4.49:1 on these tiles: just short of 4.5:1. */
+  --text-3: rgb(255 255 255 / 0.5);
   --popover-bg: #111113;
   --popover-text-3: rgb(255 255 255 / 0.58);
 
@@ -43,7 +60,8 @@
 
   --text-1: #18181b;
   --text-2: rgb(0 0 0 / 0.6);
-  --text-3: rgb(0 0 0 / 0.48);
+  /* Real text too (the Claude tile's reset line, placeholders): 4.9:1 on white. */
+  --text-3: rgb(0 0 0 / 0.56);
 
   --weekday-red: #d70015;
   --app-hover: rgb(0 0 0 / 0.05);

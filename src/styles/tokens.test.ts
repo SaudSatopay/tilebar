@@ -79,20 +79,19 @@ function solidTextContrasts(style: string): Record<string, number> {
   expect(dock[3], `${style} --dock-bg is opaque`).toBe(1);
   const tile = over(styleToken(style, 'tile-fill'), dock);
   const out: Record<string, number> = {};
-  for (const name of ['text-1', 'text-2']) out[name] = contrast(over(styleToken(style, name), tile), tile);
+  for (const name of ['text-1', 'text-2', 'text-3']) out[name] = contrast(over(styleToken(style, name), tile), tile);
   return out;
 }
 
 test('solid_white_text_contrast', () => {
   const c = solidTextContrasts('solid_white');
-  expect(c['text-1'], 'text-1').toBeGreaterThanOrEqual(4.5);
-  expect(c['text-2'], 'text-2').toBeGreaterThanOrEqual(4.5);
+  // --text-3 is real text too (the Claude tile's reset line, tile placeholders).
+  for (const name of ['text-1', 'text-2', 'text-3']) expect(c[name], name).toBeGreaterThanOrEqual(4.5);
 });
 
 test('solid_black_text_contrast', () => {
   const c = solidTextContrasts('solid_black');
-  expect(c['text-1'], 'text-1').toBeGreaterThanOrEqual(4.5);
-  expect(c['text-2'], 'text-2').toBeGreaterThanOrEqual(4.5);
+  for (const name of ['text-1', 'text-2', 'text-3']) expect(c[name], name).toBeGreaterThanOrEqual(4.5);
 });
 
 test('the solid styles use the brief\'s dock and tile colours', () => {
@@ -103,8 +102,18 @@ test('the solid styles use the brief\'s dock and tile colours', () => {
   expect(styleToken('solid_white', 'tile-border')).toEqual([0, 0, 0, 0.08]);
 });
 
-test('the glass drops the dock tint only while it draws, and a Solid style always wins', () => {
-  expect(/:root\[data-glass="on"\]\s*\{[^}]*--dock-bg:\s*transparent/.test(themesCss)).toBe(true);
+test('the glass drops the dock tint only where it has drawn, and a Solid style always wins', () => {
+  const rule = /:root\[data-glass="on"\]\s*\{([^}]*)\}/.exec(themesCss)?.[1] ?? '';
+  const dockBg = /--dock-bg:\s*([^;]+);/.exec(rule)?.[1] ?? '';
+  // Beyond the size the glass last presented at (a dock that just grew), the v1 tint shows; no
+  // strip is ever left with neither (fix round 1, I5).
+  expect(dockBg).toMatch(/linear-gradient\(\s*to right[^)]*var\(--glass-width/);
+  expect(dockBg).toMatch(/linear-gradient\(\s*to bottom[^)]*var\(--glass-height/);
+  expect(dockBg.match(/var\(--dock-tint\)/g)).toHaveLength(2);
+  // Without a reported size the whole dock is tinted.
+  expect(dockBg).toMatch(/var\(--glass-width,\s*0px\)/);
+  // The tint the glass falls back to is the v1 tint.
+  expect(token('dock-tint')).toEqual(token('dock-bg'));
   // Same specificity: the Solid blocks must come after the glass rule.
   const glassAt = themesCss.indexOf(':root[data-glass="on"]');
   expect(glassAt).toBeLessThan(themesCss.indexOf(':root[data-style="solid_black"]'));
@@ -114,7 +123,7 @@ test('the glass drops the dock tint only while it draws, and a Solid style alway
 // Properties that paint a colour; custom properties count too (a local `--x: #fff` is still a
 // hard-coded colour).
 const COLOUR_PROPERTY =
-  /^(--[\w-]+|color|background(-color|-image)?|border(-(top|right|bottom|left|block|inline))?(-color)?|outline(-color)?|box-shadow|text-shadow|fill|stroke|caret-color|accent-color|text-decoration(-color)?|column-rule(-color)?|scrollbar-color)$/;
+  /^(--[\w-]+|color|background(-color|-image)?|border(-(top|right|bottom|left|block|inline)(-(start|end))?)?(-color)?|outline(-color)?|box-shadow|text-shadow|filter|fill|stroke|stop-color|flood-color|lighting-color|caret-color|accent-color|text-decoration(-color)?|column-rule(-color)?|scrollbar-color)$/;
 const NAMED_COLOURS =
   /\b(white|black|red|green|blue|yellow|orange|gray|grey|silver|purple|pink|brown|navy|teal|cyan|magenta|lime|maroon|olive|aqua|fuchsia|gold|indigo|violet|beige|coral|crimson|khaki|salmon|tan|tomato|turquoise)\b/i;
 
@@ -158,6 +167,11 @@ test('the colour scan catches literals and allows tokens and keywords', () => {
   expect(hardCodedColours('inset 0 0 0 1px rgb(255 255 255 / 0.07)')).toEqual(['rgb(']);
   expect(hardCodedColours('var(--text-1, #fff)')).toEqual(['#fff']);
   expect(hardCodedColours('white')).toEqual(['white']);
+  expect(hardCodedColours('drop-shadow(0 1px 2px rgb(0 0 0 / 0.3))')).toEqual(['rgb(']);
+  for (const prop of ['filter', 'stop-color', 'flood-color', 'border-block-start-color', 'border-inline-end']) {
+    expect(COLOUR_PROPERTY.test(prop), prop).toBe(true);
+  }
+  expect(COLOUR_PROPERTY.test('white-space')).toBe(false);
   expect(hardCodedColours('linear-gradient(180deg, var(--battery-a), var(--battery-b))')).toEqual([]);
   expect(hardCodedColours('color-mix(in srgb, var(--battery-bubble) 90%, transparent)')).toEqual([]);
   expect(hardCodedColours('currentColor')).toEqual([]);
