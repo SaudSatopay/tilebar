@@ -19,6 +19,7 @@ const base: SettingsView = {
   clock_24h: null,
   previews: true,
   minimize_animation: true,
+  minimize_animation_available: true,
   claude_auto_renew: true,
   glass_in_screenshots: false,
 };
@@ -100,6 +101,32 @@ test.each<[string, string, SettingsPatch]>([
   render(<SettingsRoot />);
   fireEvent.click(await screen.findByRole(role, { name }));
   await waitFor(() => expect(updates()).toEqual([patch]));
+});
+
+// Final review m-4 (lane D O3): until the D3 gate passes the animation can't run, so the switch
+// is shown off and disabled, says why, and sends nothing.
+test('the Minimize animation switch is disabled, "Not available yet", while the animation is unavailable', async () => {
+  view = { ...base, minimize_animation: true, minimize_animation_available: false };
+  render(<SettingsRoot />);
+  const toggle = await screen.findByRole('checkbox', { name: 'Minimize animation' });
+  expect(toggle).toBeDisabled();
+  expect(toggle).not.toBeChecked();
+  expect(toggle).toHaveAccessibleDescription('Not available yet');
+  fireEvent.click(toggle);
+  // The other switches still work, and are not marked.
+  const previews = screen.getByRole('checkbox', { name: 'Window previews' });
+  expect(previews).toBeEnabled();
+  expect(previews).not.toHaveAccessibleDescription();
+  fireEvent.click(previews);
+  await waitFor(() => expect(updates()).toEqual([{ previews: false }]));
+});
+
+test('once available, the Minimize animation switch is a normal switch', async () => {
+  render(<SettingsRoot />);
+  const toggle = await screen.findByRole('checkbox', { name: 'Minimize animation' });
+  expect(toggle).toBeEnabled();
+  expect(toggle).toBeChecked();
+  expect(screen.queryByText('Not available yet')).not.toBeInTheDocument();
 });
 
 test('choosing System for the clock sends clock_24h: null, back to Windows\' format', async () => {

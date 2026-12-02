@@ -127,9 +127,11 @@ export function SettingsRoot() {
       <section className={s.group}>
         <h2 className={s.legend}>Options</h2>
         <Switch label="Window previews" on={view.previews} onToggle={(previews) => update({ previews })} />
+        {/* Off and disabled until the D3 gate passes (Rust's minanim::GATE_GO); Rust ignores it too. */}
         <Switch
           label="Minimize animation"
-          on={view.minimize_animation}
+          on={view.minimize_animation_available && view.minimize_animation}
+          unavailable={view.minimize_animation_available ? undefined : 'Not available yet'}
           onToggle={(minimize_animation) => update({ minimize_animation })}
         />
         <Switch
@@ -186,12 +188,42 @@ function Choice<T extends string | boolean | null>({
   );
 }
 
-function Switch({ label, on, onToggle }: { label: string; on: boolean; onToggle: (on: boolean) => void }) {
-  return (
+/** A checkbox row. With `unavailable` (why) it is disabled and shows the reason after its label,
+ *  outside it, so the reason is the checkbox's description, not part of its name. */
+function Switch({
+  label,
+  on,
+  onToggle,
+  unavailable,
+}: {
+  label: string;
+  on: boolean;
+  onToggle: (on: boolean) => void;
+  unavailable?: string;
+}) {
+  const noteId = useId();
+  const row = (
     <label className={s.row}>
-      <input type="checkbox" checked={on} onChange={(e) => onToggle(e.target.checked)} />
+      <input
+        type="checkbox"
+        checked={on}
+        disabled={unavailable !== undefined}
+        aria-describedby={unavailable === undefined ? undefined : noteId}
+        onChange={(e) => {
+          if (unavailable === undefined) onToggle(e.target.checked);
+        }}
+      />
       {label}
     </label>
+  );
+  if (unavailable === undefined) return row;
+  return (
+    <div className={s.row}>
+      {row}
+      <span id={noteId} className={s.note}>
+        {unavailable}
+      </span>
+    </div>
   );
 }
 

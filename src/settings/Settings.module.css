@@ -18,6 +18,8 @@
 .group { border: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .group legend, .legend { padding: 0; margin: 0 0 2px; font: 600 12px var(--font-text); color: var(--settings-legend); }
 .row { display: flex; align-items: center; gap: 8px; }
+/* Why a switch is disabled ("Not available yet"). */
+.note { color: var(--settings-text-2); }
 .inline { border: 0; margin: 0; padding: 0; display: flex; gap: 16px; }
 .visuallyHidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .city { display: flex; flex-direction: column; gap: 6px; }

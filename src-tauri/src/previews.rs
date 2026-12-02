@@ -4,16 +4,32 @@
 //! The dock's apps tile decides when (500 ms hover, switch at once, close 300 ms after the pointer
 //! leaves; `src/previews/hover.ts`) and calls [`show_previews`]. Rust sizes and places the
 //! `preview` window from [`card_layout`] and tells it what to render (`preview:windows`). The
-//! webview reports where each card's thumbnail box landed ([`set_preview_slots`]); Rust registers
-//! one [`Thumbnail`] per window there and shows the window on the first report, so it never shows
-//! stale cards. [`hide_previews`] drops every thumbnail.
+//! webview reports where each card's thumbnail box landed ([`set_preview_slots`]); Rust shows the
+//! window on the first report, so it never shows stale cards, and has one [`Thumbnail`] per window
+//! registered there. [`hide_previews`] drops every thumbnail.
+//!
+//! `DwmRegisterThumbnail` takes ~100 ms per window on this PC (D3 gate run 2), so thumbnails are
+//! registered and unregistered on a dedicated `previews` worker thread, never on the main thread
+//! (final review I-2): the cards show at once and each thumbnail appears when it is ready (its
+//! time is logged at debug level). DWM takes a destination window owned by another thread of the
+//! process, and a thumbnail is handed between threads with its ownership, as `minanim`'s cache
+//! does. At rest the worker blocks on its channel.
+//!
+//! Lifetimes: every thumbnail is unregistered when the previews hide (every hide path), when its
+//! window loses its card (a switch to another app), and at [`stop`]. A registration that finishes
+//! after its show is over is dropped at once, and one still queued then is never made. A thumbnail
+//! being dropped is hidden first, on the spot, so a queued unregistration can't show through the
+//! next show. The decisions are generic over the thumbnail ([`on_show`], [`on_slots`],
+//! [`worker_register`], [`on_hide`]), so tests run them against fakes.
 //!
 //! Like the dock, the preview window never takes activation (`"focusable": false`, so tao applies
 //! `WS_EX_NOACTIVATE`) and is shown and hidden with raw `ShowWindow` (`SW_SHOWNA` / `SW_HIDE`),
 //! never Tauri's `show()`. Every command here is synchronous, so they all run on the main thread,
-//! which owns the window: they are serialized, and the window calls never wait on another thread.
+//! which owns the window: they are serialized, and they never wait on the worker.
 
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use serde::Serialize;
@@ -117,7 +133,7 @@ pub fn row_size(row: &[CardBox]) -> (f64, f64) {
 
 /// Whether a slot report is for the cards on show: the same windows in the same order. A report
 /// for cards rendered before the last [`show_previews`] is stale and ignored.
-fn slots_match(cards: &[isize], slots: &[(isize, AnchorRect)]) -> bool {
+fn slots_match<R>(cards: &[isize], slots: &[(isize, R)]) -> bool {
     cards.len() == slots.len() && cards.iter().zip(slots).all(|(c, (h, _))| c == h)
 }
 
@@ -137,26 +153,258 @@ struct Shown {
     scale: f64,
     /// Waiting for the first slot report before showing.
     pending: bool,
+    /// Windows whose thumbnail the worker has been asked for (queued or registering), so each
+    /// is asked for once.
+    requested: Vec<isize>,
+    /// Each card's thumbnail box from the latest slot report (physical px, in the preview's client
+    /// area): where a thumbnail goes once it is registered.
+    slots: Vec<(isize, Rect)>,
 }
 
-struct State {
+/// The previews' thumbnails, generic over the thumbnail so tests can fake DWM.
+struct State<T> {
     shown: Option<Shown>,
-    /// One per card that has been placed, dropped (unregistered) with its card.
-    thumbs: Vec<Thumbnail>,
+    /// One per card whose thumbnail is registered: `(window, thumbnail)`.
+    thumbs: Vec<(isize, T)>,
+    /// Bumped by every hide: a registration asked for before it is for a show that is over.
+    generation: u64,
+    /// [`stop`] ran: nothing shows any more.
+    stopped: bool,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { shown: None, thumbs: Vec::new() });
+impl<T> State<T> {
+    const fn new() -> Self {
+        State { shown: None, thumbs: Vec::new(), generation: 0, stopped: false }
+    }
 
-fn state() -> MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Whether `hwnd`'s thumbnail, asked for during show `generation`, is still wanted: no hide
+    /// since, `hwnd` still has a card, and it has no thumbnail yet.
+    fn wants(&self, generation: u64, hwnd: isize) -> bool {
+        self.generation == generation
+            && self.shown.as_ref().is_some_and(|s| s.cards.contains(&hwnd))
+            && !self.thumbs.iter().any(|(h, _)| *h == hwnd)
+    }
+}
+
+static STATE: Mutex<State<Thumbnail>> = Mutex::new(State::new());
+
+fn state() -> MutexGuard<'static, State<Thumbnail>> {
+    lock(&STATE)
+}
+
+fn lock<T>(m: &Mutex<State<T>>) -> MutexGuard<'_, State<T>> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// [`show_previews`]: the cards are now `cards` (of the app's `all` windows) at `scale`. Windows
+/// that keep a card keep their thumbnail and any registration in flight; the other thumbnails are
+/// returned, to drop. The window shows at the next slot report unless it is already visible.
+fn on_show<T>(st: &mut State<T>, cards: Vec<isize>, all: Vec<isize>, scale: f64) -> Vec<T> {
+    let before = st.shown.take();
+    let visible = before.as_ref().is_some_and(|s| !s.pending);
+    let requested = before.map(|s| s.requested).unwrap_or_default().into_iter().filter(|h| cards.contains(h)).collect();
+    let (kept, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut st.thumbs).into_iter().partition(|(h, _)| cards.contains(h));
+    st.thumbs = kept;
+    st.shown = Some(Shown { cards, all, scale, pending: !visible, requested, slots: Vec::new() });
+    dropped.into_iter().map(|(_, t)| t).collect()
+}
+
+/// What a slot report asks of the caller.
+#[derive(Debug, PartialEq)]
+struct SlotsReported {
+    /// Windows to have the worker register, each once, for show `generation`.
+    register: Vec<isize>,
+    generation: u64,
+    /// The first report for these cards: show the window now.
+    show_now: bool,
+}
+
+/// [`set_preview_slots`]: the boxes (`(window, rect)`, physical px) for the cards on show. Moves
+/// the thumbnails that exist (`place`), keeps every box for those still registering, and says
+/// which windows to register and whether to show the window. `None` while hidden or for a stale
+/// report (other cards).
+fn on_slots<T>(st: &mut State<T>, slots: &[(isize, Rect)], place: &dyn Fn(&T, isize, Rect)) -> Option<SlotsReported> {
+    let State { shown, thumbs, generation, .. } = st;
+    let shown = shown.as_mut()?;
+    if !slots_match(&shown.cards, slots) {
+        return None;
+    }
+    shown.slots = slots.to_vec();
+    let mut register = Vec::new();
+    for &(hwnd, rect) in slots {
+        match thumbs.iter().find(|(h, _)| *h == hwnd) {
+            Some((_, t)) => place(t, hwnd, rect),
+            None if !shown.requested.contains(&hwnd) => {
+                shown.requested.push(hwnd);
+                register.push(hwnd);
+            }
+            None => {}
+        }
+    }
+    let show_now = std::mem::replace(&mut shown.pending, false);
+    Some(SlotsReported { register, generation: *generation, show_now })
+}
+
+/// The worker: registers `hwnd`'s thumbnail for show `generation` with `register` (the slow
+/// call, made with no lock held, and not at all for a show that is already over) and places it
+/// at its card's latest box. Returns a thumbnail to drop at once: the show ended while it
+/// registered (a hide, or a switch took its card), or the window already has one. A failed
+/// registration leaves the card empty; the next slot report asks again.
+fn worker_register<T>(
+    state: &Mutex<State<T>>,
+    generation: u64,
+    hwnd: isize,
+    register: &dyn Fn(isize) -> Option<T>,
+    place: &dyn Fn(&T, isize, Rect),
+) -> Option<T> {
+    if !lock(state).wants(generation, hwnd) {
+        return None;
+    }
+    let registered = register(hwnd);
+    let mut st = lock(state);
+    let wanted = st.wants(generation, hwnd);
+    if st.generation == generation
+        && let Some(s) = st.shown.as_mut()
+    {
+        s.requested.retain(|&h| h != hwnd);
+    }
+    let thumb = registered?;
+    if !wanted {
+        return Some(thumb);
+    }
+    let slot = st.shown.as_ref().and_then(|s| s.slots.iter().find(|(h, _)| *h == hwnd)).map(|&(_, r)| r);
+    if let Some(rect) = slot {
+        place(&thumb, hwnd, rect);
+    }
+    st.thumbs.push((hwnd, thumb));
+    None
+}
+
+/// [`hide_previews`] (and [`stop`]): ends the show. Returns whether anything was on show, and
+/// every thumbnail, to drop; registrations still queued or running are dropped when they finish.
+fn on_hide<T>(st: &mut State<T>) -> (bool, Vec<T>) {
+    st.generation += 1;
+    let was_shown = st.shown.take().is_some();
+    (was_shown, std::mem::take(&mut st.thumbs).into_iter().map(|(_, t)| t).collect())
+}
+
+// ------------------------------------------------------------------------------- the worker
+
+/// Work for the `previews` worker: the slow DWM calls.
+enum Job {
+    /// Register `hwnd`'s thumbnail on the preview window `dest` for show `generation`.
+    Register { generation: u64, dest: isize, hwnd: isize },
+    /// Unregister these (already hidden).
+    Drop(Vec<Thumbnail>),
+}
+
+struct Worker {
+    jobs: Sender<Job>,
+    /// Closed (a receive fails) once the worker has finished.
+    done: Receiver<()>,
+}
+
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+
+/// Starts the worker. Without it the thumbnails are registered on the main thread, as before.
+fn start_worker() {
+    let (jobs, rx) = mpsc::channel::<Job>();
+    let (done_tx, done) = mpsc::channel::<()>();
+    let spawned = std::thread::Builder::new().name("previews".into()).spawn(move || {
+        for job in rx {
+            run(job);
+        }
+        drop(done_tx);
+    });
+    match spawned {
+        Ok(_) => *WORKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(Worker { jobs, done }),
+        Err(e) => tracing::warn!("preview: no worker thread ({e}); thumbnails register on the main thread"),
+    }
+}
+
+/// Hands `job` to the worker, or runs it here if the worker isn't running. Never call it while
+/// holding [`STATE`].
+fn submit(job: Job) {
+    let unsent = match WORKER.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        Some(w) => w.jobs.send(job).err().map(|e| e.0),
+        None => Some(job),
+    };
+    if let Some(job) = unsent {
+        run(job);
+    }
+}
+
+fn run(job: Job) {
+    match job {
+        Job::Register { generation, dest, hwnd } => {
+            let register = |h: isize| {
+                let started = Instant::now();
+                let r = Thumbnail::register(HWND(dest as _), HWND(h as _));
+                let ms = started.elapsed().as_millis();
+                match r {
+                    Ok(t) => {
+                        tracing::debug!("preview: thumbnail of 0x{h:X} registered in {ms} ms");
+                        Some(t)
+                    }
+                    Err(e) => {
+                        // Gone meanwhile, or a window DWM won't draw: its card stays empty.
+                        tracing::debug!("preview: no thumbnail for 0x{h:X} ({ms} ms): {e}");
+                        None
+                    }
+                }
+            };
+            if let Some(late) = worker_register(&STATE, generation, hwnd, &register, &place) {
+                tracing::debug!("preview: the thumbnail of 0x{hwnd:X} came after its preview closed; dropped");
+                drop(late);
+            }
+        }
+        Job::Drop(thumbs) => drop(thumbs),
+    }
+}
+
+/// Shows `thumb` (of window `hwnd`) fitted into `rect`.
+fn place(thumb: &Thumbnail, hwnd: isize, rect: Rect) {
+    if let Err(e) = thumb.set_dest(fit(source_size(thumb, hwnd), rect), true) {
+        tracing::debug!("preview: placing the thumbnail of 0x{hwnd:X}: {e}");
+    }
+}
+
+/// Hides `thumbs` now (one cheap `DwmUpdateThumbnailProperties` each), then has the worker
+/// unregister them.
+fn release(thumbs: Vec<Thumbnail>) {
+    if thumbs.is_empty() {
+        return;
+    }
+    for t in &thumbs {
+        let _ = t.set_dest(Rect { left: 0, top: 0, right: 1, bottom: 1 }, false);
+    }
+    submit(Job::Drop(thumbs));
+}
+
+/// At exit: ends any show, unregisters every thumbnail here and now, and stops the worker, waiting
+/// a little for a registration in flight (which it then drops).
+pub fn stop() {
+    let dropped = {
+        let mut st = state();
+        st.stopped = true;
+        on_hide(&mut st).1
+    };
+    drop(dropped);
+    let worker = WORKER.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(Worker { jobs, done }) = worker {
+        drop(jobs);
+        let _ = done.recv_timeout(Duration::from_millis(500));
+    }
 }
 
 fn window(app: &AppHandle) -> anyhow::Result<WebviewWindow> {
     app.get_webview_window(LABEL).context("preview window missing")
 }
 
-/// Keeps the preview window out of Alt+Tab (the popover's subclass). Runs on the main thread.
+/// Keeps the preview window out of Alt+Tab (the popover's subclass) and starts the thumbnail
+/// worker. Runs on the main thread.
 pub fn setup(app: &App) {
+    start_worker();
     match window(app.handle()) {
         Ok(w) => {
             if let Err(e) = popover::keep_out_of_alt_tab(&w) {
@@ -219,14 +467,16 @@ fn show(app: &AppHandle, key: String, anchor: AnchorRect) -> anyhow::Result<()> 
             .collect(),
     };
     let hwnd = window(app)?.hwnd()?;
-    {
+    let cards: Vec<isize> = windows.iter().take(MAX_CARDS).map(|w| w.0).collect();
+    let dropped = {
         let mut st = state();
-        let visible = st.shown.as_ref().is_some_and(|s| !s.pending);
-        let cards: Vec<isize> = windows.iter().take(MAX_CARDS).map(|w| w.0).collect();
+        if st.stopped {
+            return Ok(());
+        }
         // Windows that keep their card keep their thumbnail (a refresh, or the same app again).
-        st.thumbs.retain(|t| cards.contains(&t.source()));
-        st.shown = Some(Shown { cards, all: windows.iter().map(|w| w.0).collect(), scale, pending: !visible });
-    }
+        on_show(&mut st, cards, windows.iter().map(|w| w.0).collect(), scale)
+    };
+    release(dropped);
     // Placed now, shown on the first slot report for these cards.
     if let Err(e) = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, size.0, size.1, SWP_NOACTIVATE) } {
         tracing::warn!("preview: SetWindowPos failed: {e}");
@@ -236,41 +486,23 @@ fn show(app: &AppHandle, key: String, anchor: AnchorRect) -> anyhow::Result<()> 
 }
 
 /// The webview's thumbnail boxes for the cards on show: `(hwnd, rect)`, rects in preview-window
-/// CSS px. Registers or moves each window's thumbnail, and shows the window on the first report.
+/// CSS px. Moves the thumbnails that exist, shows the window on the first report, and has the
+/// worker register the missing ones (each appears in its box when ready).
 #[tauri::command]
 pub fn set_preview_slots(app: AppHandle, slots: Vec<(isize, AnchorRect)>) {
     let Ok(dest) = window(&app).and_then(|w| Ok(w.hwnd()?)) else { return };
-    let show_now = {
-        let mut guard = state();
-        let st = &mut *guard;
-        let Some(shown) = st.shown.as_mut() else { return };
-        if !slots_match(&shown.cards, &slots) {
-            return;
-        }
-        for &(hwnd, rect) in &slots {
-            let at = match st.thumbs.iter().position(|t| t.source() == hwnd) {
-                Some(i) => i,
-                None => match Thumbnail::register(dest, HWND(hwnd as _)) {
-                    Ok(t) => {
-                        st.thumbs.push(t);
-                        st.thumbs.len() - 1
-                    }
-                    Err(e) => {
-                        // Gone meanwhile, or a window DWM won't draw: its card stays empty.
-                        tracing::debug!("preview: no thumbnail for 0x{hwnd:X}: {e}");
-                        continue;
-                    }
-                },
-            };
-            let thumb = &st.thumbs[at];
-            if let Err(e) = thumb.set_dest(fit(source_size(thumb, hwnd), to_physical(rect, shown.scale)), true) {
-                tracing::debug!("preview: placing the thumbnail of 0x{hwnd:X}: {e}");
-            }
-        }
-        std::mem::replace(&mut shown.pending, false)
+    let reported = {
+        let mut st = state();
+        let Some(scale) = st.shown.as_ref().map(|s| s.scale) else { return };
+        let slots: Vec<(isize, Rect)> = slots.iter().map(|&(hwnd, r)| (hwnd, to_physical(r, scale))).collect();
+        on_slots(&mut st, &slots, &place)
     };
-    if show_now {
+    let Some(r) = reported else { return };
+    if r.show_now {
         let _ = unsafe { ShowWindow(dest, SW_SHOWNA) };
+    }
+    for hwnd in r.register {
+        submit(Job::Register { generation: r.generation, dest: dest.0 as isize, hwnd });
     }
 }
 
@@ -297,11 +529,8 @@ pub fn hide_previews(app: AppHandle) {
 
 /// Drops every thumbnail, hides the window and tells both windows (`preview:windows` with no key).
 fn hide(app: &AppHandle) {
-    let was_shown = {
-        let mut st = state();
-        st.thumbs.clear();
-        st.shown.take().is_some()
-    };
+    let (was_shown, dropped) = on_hide(&mut state());
+    release(dropped);
     if !was_shown {
         return;
     }
@@ -312,7 +541,7 @@ fn hide(app: &AppHandle) {
 }
 
 /// Whether `hwnd` is one of the windows on show: the actions take no other HWND from the webview.
-fn on_show(hwnd: isize) -> bool {
+fn is_on_show(hwnd: isize) -> bool {
     state().shown.as_ref().is_some_and(|s| s.all.contains(&hwnd))
 }
 
@@ -320,7 +549,7 @@ fn on_show(hwnd: isize) -> bool {
 /// minimized), as an app click does.
 #[tauri::command]
 pub fn preview_activate(app: AppHandle, hwnd: isize) {
-    let known = on_show(hwnd);
+    let known = is_on_show(hwnd);
     hide(&app);
     if known {
         actions::on_activation_thread(move || actions::activate(hwnd));
@@ -333,7 +562,7 @@ pub fn preview_activate(app: AppHandle, hwnd: isize) {
 /// the previews again once the app's window count changes.
 #[tauri::command]
 pub fn preview_close(hwnd: isize) {
-    if on_show(hwnd) {
+    if is_on_show(hwnd) {
         actions::close(hwnd);
     } else {
         tracing::warn!("preview_close: 0x{hwnd:X} is not on show; ignored");
@@ -394,7 +623,7 @@ mod tests {
         assert!(slots_match(&[1, 2], &[(1, r), (2, r)]));
         assert!(!slots_match(&[1, 2], &[(2, r), (1, r)]), "another order: stale");
         assert!(!slots_match(&[1, 2], &[(1, r)]), "another app's cards");
-        assert!(!slots_match(&[1, 2], &[]));
+        assert!(!slots_match::<AnchorRect>(&[1, 2], &[]));
     }
 
     #[test]
@@ -402,6 +631,165 @@ mod tests {
         let r = AnchorRect { x: 14.0, y: 38.0, width: 200.0, height: 124.0 };
         assert_eq!(to_physical(r, 1.0), Rect { left: 14, top: 38, right: 214, bottom: 162 });
         assert_eq!(to_physical(r, 1.5), Rect { left: 21, top: 57, right: 321, bottom: 243 });
+    }
+
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    /// A thumbnail stand-in: dropping it is unregistering it, recorded in `log`.
+    struct FakeThumb {
+        hwnd: isize,
+        log: Rc<RefCell<Vec<isize>>>,
+    }
+
+    impl Drop for FakeThumb {
+        fn drop(&mut self) {
+            self.log.borrow_mut().push(self.hwnd);
+        }
+    }
+
+    const BOX: Rect = Rect { left: 14, top: 38, right: 214, bottom: 162 };
+
+    /// A state, the unregistration log, and what was placed where.
+    struct Fakes {
+        state: Mutex<State<FakeThumb>>,
+        unregistered: Rc<RefCell<Vec<isize>>>,
+        placed: RefCell<Vec<(isize, Rect)>>,
+        registrations: Cell<usize>,
+    }
+
+    impl Fakes {
+        fn new() -> Self {
+            Fakes { state: Mutex::new(State::new()), unregistered: Rc::default(), placed: RefCell::default(), registrations: Cell::new(0) }
+        }
+        fn thumb(&self, hwnd: isize) -> FakeThumb {
+            self.registrations.set(self.registrations.get() + 1);
+            FakeThumb { hwnd, log: self.unregistered.clone() }
+        }
+        fn place(&self) -> impl Fn(&FakeThumb, isize, Rect) + '_ {
+            |_, hwnd, rect| self.placed.borrow_mut().push((hwnd, rect))
+        }
+        /// Shows `cards` and reports a box for each: what the slot report asked for.
+        fn show(&self, cards: &[isize]) -> SlotsReported {
+            let dropped = on_show(&mut lock(&self.state), cards.to_vec(), cards.to_vec(), 1.0);
+            drop(dropped);
+            let slots: Vec<(isize, Rect)> = cards.iter().map(|&h| (h, BOX)).collect();
+            on_slots(&mut lock(&self.state), &slots, &self.place()).expect("a report for the cards on show")
+        }
+        /// The worker registering `hwnd` for `generation` with nothing in the way.
+        fn register(&self, generation: u64, hwnd: isize) -> Option<FakeThumb> {
+            worker_register(&self.state, generation, hwnd, &|h| Some(self.thumb(h)), &self.place())
+        }
+        fn thumbs(&self) -> Vec<isize> {
+            lock(&self.state).thumbs.iter().map(|(h, _)| *h).collect()
+        }
+    }
+
+    #[test]
+    fn slot_reports_show_the_cards_at_once_and_ask_for_each_thumbnail_once() {
+        let f = Fakes::new();
+        let r = f.show(&[1, 2, 3]);
+        assert!(r.show_now, "the cards show at once, before any thumbnail");
+        assert_eq!(r.register, vec![1, 2, 3], "registration goes to the worker");
+        assert_eq!(f.registrations.get(), 0, "nothing registered on the caller's thread");
+        // Another report while the worker is busy asks for nothing again and doesn't re-show.
+        let again = on_slots(&mut lock(&f.state), &[(1, BOX), (2, BOX), (3, BOX)], &f.place()).unwrap();
+        assert_eq!((again.register.len(), again.show_now), (0, false));
+        // Each thumbnail lands in its card's latest box when it is ready.
+        let moved = Rect { left: 20, ..BOX };
+        on_slots(&mut lock(&f.state), &[(1, moved), (2, BOX), (3, BOX)], &f.place()).unwrap();
+        assert!(f.register(r.generation, 1).is_none());
+        assert_eq!(*f.placed.borrow(), vec![(1, moved)]);
+        // Once registered, a report moves it on the spot.
+        on_slots(&mut lock(&f.state), &[(1, BOX), (2, BOX), (3, BOX)], &f.place()).unwrap();
+        assert_eq!(f.placed.borrow().last(), Some(&(1, BOX)));
+        // A report for other cards (stale) does nothing.
+        assert!(on_slots(&mut lock(&f.state), &[(9, BOX)], &f.place()).is_none());
+    }
+
+    // Final review I-2: a registration that finishes after the preview closed never shows.
+    #[test]
+    fn late_registration_after_hide_is_dropped() {
+        let f = Fakes::new();
+        let r = f.show(&[1, 2]);
+        // The worker starts on window 1; the preview closes during DWM's ~100 ms.
+        let hide_meanwhile = |h: isize| {
+            let (was_shown, gone) = on_hide(&mut lock(&f.state));
+            assert!(was_shown);
+            drop(gone);
+            Some(f.thumb(h))
+        };
+        let late = worker_register(&f.state, r.generation, 1, &hide_meanwhile, &f.place());
+        assert!(late.is_some(), "handed back to be dropped at once");
+        drop(late);
+        assert_eq!(*f.unregistered.borrow(), vec![1], "unregistered at once");
+        assert!(f.placed.borrow().is_empty(), "never placed or shown");
+        assert!(f.thumbs().is_empty());
+        // Window 2's queued registration isn't even made: its show is over.
+        assert!(f.register(r.generation, 2).is_none());
+        assert_eq!(f.registrations.get(), 1);
+        // Shown again (the same app): a new generation; the old queue's work can't land in it.
+        let r2 = f.show(&[1, 2]);
+        assert_ne!(r2.generation, r.generation);
+        assert_eq!(r2.register, vec![1, 2], "asked for again");
+        assert!(f.register(r.generation, 1).is_none(), "stale: not made");
+        assert_eq!(f.registrations.get(), 1);
+        assert!(f.register(r2.generation, 1).is_none());
+        assert_eq!(f.thumbs(), vec![1]);
+        // A switch away while window 2 registers: dropped at once too.
+        let switch_meanwhile = |h: isize| {
+            let gone = on_show(&mut lock(&f.state), vec![7], vec![7], 1.0);
+            drop(gone);
+            Some(f.thumb(h))
+        };
+        let late = worker_register(&f.state, r2.generation, 2, &switch_meanwhile, &f.place());
+        assert!(late.is_some());
+        drop(late);
+        assert_eq!(*f.unregistered.borrow(), vec![1, 1, 2], "window 1 lost its card, window 2 came late");
+        assert!(f.thumbs().is_empty());
+    }
+
+    #[test]
+    fn hide_unregisters_all() {
+        let f = Fakes::new();
+        let r = f.show(&[1, 2, 3]);
+        for h in [1, 2, 3] {
+            assert!(f.register(r.generation, h).is_none());
+        }
+        assert_eq!(f.thumbs(), vec![1, 2, 3]);
+        let (was_shown, gone) = on_hide(&mut lock(&f.state));
+        assert!(was_shown);
+        assert_eq!(gone.len(), 3, "every thumbnail goes, to be hidden and unregistered");
+        drop(gone);
+        assert_eq!(*f.unregistered.borrow(), vec![1, 2, 3]);
+        let st = lock(&f.state);
+        assert!(st.shown.is_none() && st.thumbs.is_empty());
+        drop(st);
+        // Hiding again is a no-op.
+        let (was_shown, gone) = on_hide(&mut lock(&f.state));
+        assert!(!was_shown && gone.is_empty());
+        // A failed registration leaves its card empty; the next report asks again.
+        let r = f.show(&[4]);
+        assert!(worker_register(&f.state, r.generation, 4, &|_| None, &f.place()).is_none());
+        let again = on_slots(&mut lock(&f.state), &[(4, BOX)], &f.place()).unwrap();
+        assert_eq!(again.register, vec![4]);
+    }
+
+    #[test]
+    fn a_switch_keeps_the_thumbnails_of_windows_that_keep_their_card() {
+        let f = Fakes::new();
+        let r = f.show(&[1, 2]);
+        for h in [1, 2] {
+            f.register(r.generation, h);
+        }
+        // The same app refreshed with a window gone and a new one: 2 stays, 1 goes, 3 is new.
+        let gone = on_show(&mut lock(&f.state), vec![2, 3], vec![2, 3], 1.0);
+        assert_eq!(gone.iter().map(|t| t.hwnd).collect::<Vec<_>>(), vec![1]);
+        drop(gone);
+        assert_eq!(f.thumbs(), vec![2]);
+        let r2 = on_slots(&mut lock(&f.state), &[(2, BOX), (3, BOX)], &f.place()).unwrap();
+        assert_eq!(r2.register, vec![3], "only the new window");
+        assert!(!r2.show_now, "already visible: no re-show");
     }
 
     #[test]

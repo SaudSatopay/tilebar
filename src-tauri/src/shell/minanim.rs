@@ -93,8 +93,10 @@ const RECHECK_AFTER: Duration = Duration::from_millis(100);
 const RECHECKS: u8 = 3;
 /// Whether the live gate passed (`spike-minrect.md`): the flight reads as "into the icon" and
 /// starts within a frame of Windows' fade. Until then GETMINRECT is never answered outside the
-/// gate, so Windows' own minimize animation plays and the Settings switch has no effect. Go: set
-/// true. No-go: leave false and set `Config::minimize_animation`'s default to false.
+/// gate, so Windows' own minimize animation plays, and the Settings switch is disabled ("Not
+/// available yet", `SettingsView::minimize_animation_available`) and ignored by
+/// `update_settings`. Go: set true (the switch becomes available). No-go: leave false and set
+/// `Config::minimize_animation`'s default to false.
 pub const GATE_GO: bool = false;
 /// Whether the restore's GETMINRECT is answered after a grow animation (held for [`RESTORE_MS`]).
 /// Gate run 1 showed that Windows keeps the window as it was until the answer arrives, without

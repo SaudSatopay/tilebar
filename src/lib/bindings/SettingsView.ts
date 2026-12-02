@@ -15,4 +15,9 @@ unit: TempUnit, launch_at_login: boolean, edge: DockEdge, size: DockSize, shape:
 /**
  * `None`: Windows' short-time format.
  */
-clock_24h: boolean | null, previews: boolean, minimize_animation: boolean, claude_auto_renew: boolean, glass_in_screenshots: boolean, };
+clock_24h: boolean | null, previews: boolean, minimize_animation: boolean, 
+/**
+ * Whether the minimize animation can run in this build (`minanim::GATE_GO`, the D3 gate).
+ * While it can't, Settings shows its switch disabled and `update_settings` ignores it.
+ */
+minimize_animation_available: boolean, claude_auto_renew: boolean, glass_in_screenshots: boolean, };

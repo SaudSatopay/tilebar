@@ -22,7 +22,7 @@ use crate::config::{self, City, Config, DockEdge, DockShape, DockSize, DockStyle
 use crate::emit::{ChangeEmitter, SnapshotStore};
 use crate::services::weather::{self, WeatherService};
 use crate::services::{self, ServiceCtx, ServiceRegistry};
-use crate::shell::taskbar;
+use crate::shell::{minanim, taskbar};
 
 const SETTINGS_LABEL: &str = "settings";
 const PICKER_LABEL: &str = "picker";
@@ -50,6 +50,9 @@ pub struct SettingsView {
     pub clock_24h: Option<bool>,
     pub previews: bool,
     pub minimize_animation: bool,
+    /// Whether the minimize animation can run in this build (`minanim::GATE_GO`, the D3 gate).
+    /// While it can't, Settings shows its switch disabled and `update_settings` ignores it.
+    pub minimize_animation_available: bool,
     pub claude_auto_renew: bool,
     pub glass_in_screenshots: bool,
 }
@@ -138,9 +141,17 @@ pub fn view_of(cfg: &Config, region_unit: TempUnit) -> SettingsView {
         clock_24h: cfg.clock_24h,
         previews: cfg.previews,
         minimize_animation: cfg.minimize_animation,
+        minimize_animation_available: minanim::GATE_GO,
         claude_auto_renew: cfg.claude_auto_renew,
         glass_in_screenshots: cfg.glass_in_screenshots,
     }
+}
+
+/// [`set`] for the minimize animation switch: only while the animation can run (`available`,
+/// the D3 gate). Before that a Settings save can't change the stored value, so the switch never
+/// claims an animation that doesn't run (final review m-4).
+fn set_minimize_animation(field: &mut bool, value: Option<bool>, available: bool) -> bool {
+    available && set(field, value)
 }
 
 /// Sets `*field` to `value` if given and different; returns whether it changed.
@@ -245,7 +256,7 @@ pub fn apply_patch(cfg: &mut Config, patch: &SettingsPatch, fx: &dyn Effects, di
         | set(&mut cfg.style, patch.style)
         | set(&mut cfg.clock_24h, patch.clock_24h);
     set(&mut cfg.previews, patch.previews);
-    set(&mut cfg.minimize_animation, patch.minimize_animation);
+    set_minimize_animation(&mut cfg.minimize_animation, patch.minimize_animation, minanim::GATE_GO);
     set(&mut cfg.claude_auto_renew, patch.claude_auto_renew);
     set(&mut cfg.glass_in_screenshots, patch.glass_in_screenshots);
     let mut autostart_err = None;
@@ -760,6 +771,30 @@ mod tests {
         assert_eq!(apply_patch(&mut c, &patch, &Fake::default(), d.path()).unwrap(), Applied::default());
         let v = view_of(&Config::load(d.path()), TempUnit::C);
         assert_eq!((v.previews, v.minimize_animation, v.claude_auto_renew, v.glass_in_screenshots), (false, false, false, true));
+    }
+
+    // Final review m-4 (lane D O3): until the D3 gate passes, the switch can't turn the
+    // animation on, and the view says it isn't available.
+    #[test]
+    fn minimize_animation_patch_is_ignored_while_the_gate_is_off() {
+        let mut on = false;
+        assert!(!set_minimize_animation(&mut on, Some(true), false), "gate off: ignored");
+        assert!(!on);
+        let mut off = true;
+        assert!(!set_minimize_animation(&mut off, Some(false), false), "gate off: ignored either way");
+        assert!(off);
+        assert!(set_minimize_animation(&mut on, Some(true), true), "gate passed: applied");
+        assert!(on);
+        // Through a real save, with the shipped gate: the stored value only moves once it is Go.
+        let d = tempdir().unwrap();
+        let mut c = Config::default();
+        let before = c.minimize_animation;
+        apply_patch(&mut c, &SettingsPatch { minimize_animation: Some(!before), ..Default::default() }, &Fake::default(), d.path()).unwrap();
+        let want = if crate::shell::minanim::GATE_GO { !before } else { before };
+        assert_eq!(c.minimize_animation, want);
+        assert_eq!(Config::load(d.path()).minimize_animation, want);
+        // The one constant drives the switch's availability.
+        assert_eq!(view_of(&c, TempUnit::C).minimize_animation_available, crate::shell::minanim::GATE_GO);
     }
 
     #[test]

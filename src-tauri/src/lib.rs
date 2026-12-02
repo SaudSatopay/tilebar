@@ -208,6 +208,7 @@ pub fn run() {
             }
             RunEvent::ExitRequested { .. } => shell::taskbar::quit_and_restore(app),
             RunEvent::Exit => {
+                previews::stop();
                 services::screentime::flush_and_stop();
                 shell::appbar::APPBAR.unregister();
                 drop(LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner).take());
