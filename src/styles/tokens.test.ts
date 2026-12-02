@@ -120,6 +120,46 @@ test('the glass drops the dock tint only where it has drawn, and a Solid style a
   expect(glassAt).toBeLessThan(themesCss.indexOf(':root[data-style="solid_white"]'));
 });
 
+/**
+ * The painted position (viewport px) of where the glass rule's `axis` layer starts tinting, on a
+ * dock root zoomed by `zoom` (lane A: `zoom: var(--size-factor)`), whose own box is `boxPx` CSS px
+ * along that axis, for a glass that presented at `glassPx` viewport px. Evaluates the rule's own
+ * `calc()` with the values substituted.
+ */
+function tintStart(axis: 'width' | 'height', glassPx: number, zoom: number, boxPx: number): number {
+  const rule = /:root\[data-glass="on"\]\s*\{([^}]*)\}/.exec(themesCss)?.[1] ?? '';
+  const dir = axis === 'width' ? 'right' : 'bottom';
+  const stop = new RegExp(`to ${dir},\\s*transparent\\s+(calc\\(.*?\\)),\\s*var\\(--dock-tint\\)`, 's').exec(rule)?.[1];
+  if (!stop) throw new Error(`no ${axis} stop in the glass rule`);
+  const subs: Array<[string, string]> = [
+    [`var(--glass-${axis}, 0px)`, String(glassPx)],
+    ['var(--size-factor, 1)', String(zoom)],
+    ['var(--dock-radius)', '18'],
+    ['100%', String(boxPx)],
+    ['0px', '0'],
+    ['calc(', '('],
+    ['min(', 'Math.min('],
+    ['max(', 'Math.max('],
+  ];
+  const js = subs.reduce((acc, [from, to]) => acc.split(from).join(to), stop);
+  // Lengths inside the zoomed root paint at zoom × their value.
+  return (new Function(`return ${js};`)() as number) * zoom;
+}
+
+test('glass_size_vars_are_unzoomed', () => {
+  for (const zoom of [0.867, 1, 1.167]) {
+    for (const [axis, glass] of [['width', 1234], ['height', 60 * zoom]] as const) {
+      // Steady state: the root's box (zoomed) is the window the glass presented at: no tint over it.
+      expect(tintStart(axis, glass, zoom, glass / zoom), `${axis} at ${zoom}`).toBeCloseTo(glass, 6);
+      // Grown by 46 px before the glass caught up: the tint starts at the old glass edge (minus at
+      // most the old corner), so the new strip is covered.
+      const start = tintStart(axis, glass, zoom, (glass + 46) / zoom);
+      expect(start, `${axis} at ${zoom}`).toBeLessThanOrEqual(glass);
+      expect(start, `${axis} at ${zoom}`).toBeGreaterThanOrEqual(glass - 18 * zoom - 1e-6);
+    }
+  }
+});
+
 // Properties that paint a colour; custom properties count too (a local `--x: #fff` is still a
 // hard-coded colour).
 const COLOUR_PROPERTY =

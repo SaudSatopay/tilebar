@@ -7,17 +7,19 @@
    the window and the glass catch up, so no strip ever shows neither glass nor tint. Past the glass
    the tint also covers its old rounded corner (up to --dock-radius back). In steady state both
    layers start beyond the dock and paint nothing. Any failure clears data-glass and the whole v1
-   tint is back (v2 spec §5.1 step 6). */
+   tint is back (v2 spec §5.1 step 6).
+   The glass size is in viewport px, but this paints on the dock root, which the S/M/L size zooms
+   by --size-factor: dividing by it keeps the stops at the glass's real edge (fix round 2, N1). */
 :root[data-glass="on"] {
   --dock-bg:
     linear-gradient(
       to right,
-      transparent calc(var(--glass-width, 0px) - min(var(--dock-radius), max(0px, 100% - var(--glass-width, 0px)))),
+      transparent calc(var(--glass-width, 0px) / var(--size-factor, 1) - min(var(--dock-radius), max(0px, 100% - var(--glass-width, 0px) / var(--size-factor, 1)))),
       var(--dock-tint) 0
     ),
     linear-gradient(
       to bottom,
-      transparent calc(var(--glass-height, 0px) - min(var(--dock-radius), max(0px, 100% - var(--glass-height, 0px)))),
+      transparent calc(var(--glass-height, 0px) / var(--size-factor, 1) - min(var(--dock-radius), max(0px, 100% - var(--glass-height, 0px) / var(--size-factor, 1)))),
       var(--dock-tint) 0
     );
 }
