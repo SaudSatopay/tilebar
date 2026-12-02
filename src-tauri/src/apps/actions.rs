@@ -218,7 +218,7 @@ pub fn should_hand_back(still_ours: bool, minimized: impl FnOnce() -> bool) -> b
 /// Runs a foreground switch on a short-lived thread of its own, never on the shell message
 /// thread (it runs the taskbar guard, the WinEvent hooks and the end-session restore): a switch
 /// that waits on a hung app, or on a minimized window's restore, then stalls only this thread.
-fn on_activation_thread(f: impl FnOnce() + Send + 'static) {
+pub(crate) fn on_activation_thread(f: impl FnOnce() + Send + 'static) {
     let spawned = std::thread::Builder::new().name("apps-activate".into()).spawn(move || {
         // Creates this thread's message queue, which AttachThreadInput needs.
         let mut msg = MSG::default();
@@ -317,7 +317,7 @@ pub fn activation_target(
 
 /// Restores `hwnd` if minimized and brings it, or its dialog ([`activation_target`]), to the
 /// front. Runs on an activation thread ([`on_activation_thread`]).
-fn activate(hwnd: isize) {
+pub(crate) fn activate(hwnd: isize) {
     let h = HWND(hwnd as _);
     unsafe {
         // Gone already (e.g. the window "Close window" just closed).
@@ -411,7 +411,7 @@ fn minimize(hwnd: isize) {
 }
 
 /// Asks `hwnd` to close, as its close button would; the app may still prompt to save.
-fn close(hwnd: isize) {
+pub(crate) fn close(hwnd: isize) {
     if let Err(e) = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0)) } {
         tracing::warn!("close: PostMessageW(WM_CLOSE) failed: {e}");
     }

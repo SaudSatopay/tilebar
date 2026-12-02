@@ -11,9 +11,10 @@
 //! path), [`emergency_restore`] (panic hook, `WM_ENDSESSION`) and, from outside the process,
 //! the watchdog (`watchdog.rs`), which calls [`restore`] with the state saved in the config.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,13 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// Whether the last restore in this process failed (any step). Quit then records an unclean
 /// shutdown, so the watchdog redoes the full restore right after exit.
 static RESTORE_INCOMPLETE: AtomicBool = AtomicBool::new(false);
+/// Live [`GuardSuspension`]s. While above 0 the guard leaves shown trays alone (the tray button
+/// shows `Shell_TrayWnd` for ~75 ms, v2 spec §5.10); `HIDING` itself is untouched, so a restore
+/// or re-hide meanwhile works as usual.
+static SUSPENSIONS: AtomicUsize = AtomicUsize::new(0);
+/// Bumped by every restore ([`restore_steps`]), so work that found the taskbar hidden can tell
+/// that a restore ran since ([`still_hidden`]).
+static RESTORES: AtomicU64 = AtomicU64::new(0);
 
 const NOT_HIDDEN: u8 = 0;
 /// Byte of the StuckRects3 `Settings` blob that holds the `ABS_*` flags.
@@ -307,6 +315,111 @@ pub fn hidden_mode() -> Option<TaskbarMode> {
     mode_from_code(HIDDEN_MODE.load(Ordering::Acquire))
 }
 
+/// Suspends the guard until the returned value drops: Explorer's trays may then be shown
+/// without the guard re-hiding them. Nesting is counted; the guard resumes when the last one
+/// drops, and any tray left visible is hidden then ([`GuardSuspension`]). Keep it short (the tray
+/// button holds it for ~75 ms) and hold it as a local, so every path drops it, unwinding included.
+pub fn suspend_guard() -> GuardSuspension {
+    SUSPENSIONS.fetch_add(1, Ordering::SeqCst);
+    GuardSuspension { hidden_by_holder: RefCell::new(Vec::new()) }
+}
+
+/// Whether a [`GuardSuspension`] is alive.
+pub fn guard_suspended() -> bool {
+    SUSPENSIONS.load(Ordering::SeqCst) > 0
+}
+
+/// RAII from [`suspend_guard`]. Dropping the last one resumes the guard and, while it is hiding
+/// the taskbar, hides any tray still visible: a show during the suspension was skipped by the
+/// guard, and nothing else would hide it again.
+#[must_use = "the guard resumes as soon as the suspension is dropped"]
+pub struct GuardSuspension {
+    /// Trays the holder has already posted a hide for ([`GuardSuspension::hides`]): their hide may
+    /// not have landed yet, so the resume doesn't hide (and log) them a second time.
+    hidden_by_holder: RefCell<Vec<isize>>,
+}
+
+impl GuardSuspension {
+    /// The holder has posted a hide for `tray` itself.
+    pub fn hides(&self, tray: isize) {
+        self.hidden_by_holder.borrow_mut().push(tray);
+    }
+}
+
+impl Drop for GuardSuspension {
+    fn drop(&mut self) {
+        if SUSPENSIONS.fetch_sub(1, Ordering::SeqCst) == 1 {
+            rehide_after_suspension(&self.hidden_by_holder.borrow());
+        }
+    }
+}
+
+/// The last suspension ended. Only while the guard is on (`HIDING`), so a restore that ran
+/// meanwhile is never undone. Posted (`ShowWindowAsync`): it never waits on Explorer.
+fn rehide_after_suspension(hidden_by_holder: &[isize]) {
+    if !HIDING.load(Ordering::SeqCst) {
+        return;
+    }
+    let visible: Vec<(isize, bool)> = trays().iter().map(|&t| (t.0 as isize, unsafe { IsWindowVisible(t) }.as_bool())).collect();
+    for tray in trays_to_rehide(&visible, hidden_by_holder) {
+        if HIDING.load(Ordering::SeqCst) {
+            let _ = unsafe { ShowWindowAsync(HWND(tray as _), SW_HIDE) };
+            tracing::info!("taskbar: tray 0x{tray:X} still visible after a guard suspension; hidden");
+        }
+    }
+}
+
+/// The trays to hide when a suspension ends: the visible ones (`(tray, visible)`), except those
+/// whose hide the holder already posted.
+fn trays_to_rehide(visible: &[(isize, bool)], hidden_by_holder: &[isize]) -> Vec<isize> {
+    visible.iter().filter(|(t, v)| *v && !hidden_by_holder.contains(t)).map(|(t, _)| *t).collect()
+}
+
+/// The op lock (hide / re-hide / restore / quit), for work on Explorer's trays that must not
+/// interleave with them: the tray button holds it for its whole press (≤ ~150 ms), so a quit or
+/// a restore waits for the press instead of landing in the middle of it.
+pub(crate) fn lock_ops() -> MutexGuard<'static, ()> {
+    ops()
+}
+
+/// The taskbar's state as some work found it: hidden by the guard ("Hide completely"), as of
+/// a given restore count. [`hidden_state`] takes it, [`still_hidden`] checks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HiddenState {
+    restores: u64,
+}
+
+impl HiddenState {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        HiddenState { restores: 0 }
+    }
+}
+
+/// `Some` while this process hides the trays with the guard ("Hide completely").
+pub fn hidden_state() -> Option<HiddenState> {
+    let completely = hidden_mode() == Some(TaskbarMode::HideCompletely);
+    (HIDING.load(Ordering::SeqCst) && completely).then(|| HiddenState { restores: RESTORES.load(Ordering::SeqCst) })
+}
+
+/// Whether the taskbar is still as `found` found it: hidden by the guard, and no restore has run
+/// since. Only then may a tray shown meanwhile be hidden again; after a restore (quit, the panic
+/// hook, `WM_ENDSESSION`, a mode switch) hiding it would strand the user without a taskbar.
+pub fn still_hidden(found: HiddenState) -> bool {
+    may_rehide(Some(found), HIDING.load(Ordering::SeqCst), hidden_mode() == Some(TaskbarMode::HideCompletely), RESTORES.load(Ordering::SeqCst))
+}
+
+/// [`still_hidden`]'s rule over the raw state.
+fn may_rehide(found: Option<HiddenState>, hiding: bool, completely: bool, restores_now: u64) -> bool {
+    found.is_some_and(|f| hiding && completely && f.restores == restores_now)
+}
+
+/// Whether the guard hides a window shown with `id_object`: a whole window, while it is hiding
+/// the taskbar and no [`GuardSuspension`] is alive. The class check comes after.
+fn guard_acts(id_object: i32, hiding: bool, suspensions: usize) -> bool {
+    id_object == OBJID_WINDOW.0 && hiding && suspensions == 0
+}
+
 /// Hides the taskbar. Persist the state first, and pass its `was_autohide` (chosen by
 /// [`was_autohide_source`]): it is what every restore in this process puts back, so the live
 /// state, which may still be our own auto-hide, is never re-read here. "Hide completely":
@@ -507,7 +620,9 @@ fn take_hidden() -> Option<bool> {
 /// Restore steps 1–4 (§14). Takes no lock: [`emergency_restore`] runs it too.
 fn restore_steps(was_autohide: bool) -> anyhow::Result<()> {
     // 1. Guard off. The flag stops it at once; the hook can only be removed on its own thread.
-    //    (In the watchdog there is neither a msgwindow nor a hook.)
+    //    (In the watchdog there is neither a msgwindow nor a hook.) The count tells a tray press
+    //    in flight not to hide the tray again ([`still_hidden`]).
+    RESTORES.fetch_add(1, Ordering::SeqCst);
     HIDING.store(false, Ordering::SeqCst);
     if msgwindow::msg_hwnd() != 0 {
         msgwindow::run_on_msg_thread(Box::new(remove_guard));
@@ -614,7 +729,7 @@ unsafe extern "system" fn guard_proc(
     _thread: u32,
     _time: u32,
 ) {
-    if id_object != OBJID_WINDOW.0 || !HIDING.load(Ordering::Relaxed) {
+    if !guard_acts(id_object, HIDING.load(Ordering::Relaxed), SUSPENSIONS.load(Ordering::Relaxed)) {
         return;
     }
     let mut class = [0u16; 32];
@@ -719,9 +834,53 @@ fn read_stuck_rects() -> anyhow::Result<Option<Vec<u8>>> {
     Ok(Some(blob))
 }
 
+/// Serializes tests that read [`guard_suspended`]: the count is process-wide, and tests run in
+/// parallel (here and in `tray.rs`).
+#[cfg(test)]
+pub(crate) static SUSPENSION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_suspension_nests() {
+        let _one_at_a_time = SUSPENSION_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(!guard_suspended());
+        let outer = suspend_guard();
+        let inner = suspend_guard();
+        assert!(guard_suspended());
+        drop(inner);
+        assert!(guard_suspended(), "the outer suspension still holds");
+        drop(outer);
+        assert!(!guard_suspended());
+    }
+    #[test]
+    fn the_resume_skips_trays_the_holder_already_hides() {
+        // The main tray (1): the press posted its hide, which hasn't landed yet. The secondary (2):
+        // Explorer showed it meanwhile. 3 is hidden.
+        assert_eq!(trays_to_rehide(&[(1, true), (2, true), (3, false)], &[1]), vec![2]);
+        assert_eq!(trays_to_rehide(&[(1, true)], &[]), vec![1]);
+        assert!(trays_to_rehide(&[(1, false)], &[]).is_empty());
+    }
+    #[test]
+    fn rehide_only_in_the_state_found() {
+        let found = Some(HiddenState { restores: 3 });
+        assert!(may_rehide(found, true, true, 3));
+        assert!(!may_rehide(found, true, true, 4), "a restore ran since (and the taskbar was hidden again)");
+        assert!(!may_rehide(found, false, true, 3), "restored: the guard is off");
+        assert!(!may_rehide(found, true, false, 3), "switched to Auto-hide");
+        assert!(!may_rehide(None, true, true, 3), "it wasn't hidden by the guard to begin with");
+    }
+    #[test]
+    fn the_guard_leaves_trays_alone_while_suspended() {
+        let window = OBJID_WINDOW.0;
+        assert!(guard_acts(window, true, 0));
+        assert!(!guard_acts(window, true, 1), "suspended");
+        assert!(!guard_acts(window, true, 2), "nested");
+        assert!(!guard_acts(window, false, 0), "not hiding");
+        assert!(!guard_acts(-4, true, 0), "OBJID_CLIENT: not a whole window");
+    }
 
     fn saved(hidden: bool, clean: bool) -> SavedTaskbar {
         SavedTaskbar { was_autohide: false, hidden_by_us: hidden, clean_shutdown: clean, pid: 7 }

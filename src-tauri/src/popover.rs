@@ -164,8 +164,8 @@ pub fn popover_exstyle(ex: u32) -> u32 {
 
 /// Subclasses the popover and applies [`popover_exstyle`] now; the subclass re-applies it
 /// whenever tao rewrites `GWL_EXSTYLE` (it does on every `show()` / `hide()`). Call on the main
-/// thread, which owns the window.
-fn keep_out_of_alt_tab(popover: &WebviewWindow) -> tauri::Result<()> {
+/// thread, which owns the window. The hover preview window uses it too.
+pub(crate) fn keep_out_of_alt_tab(popover: &WebviewWindow) -> tauri::Result<()> {
     let hwnd = popover.hwnd()?;
     unsafe {
         if !SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0).as_bool() {
@@ -215,7 +215,7 @@ fn physical_size(width: f64, height: f64, scale: f64) -> (i32, i32) {
 }
 
 /// Work area of the monitor nearest to `p`.
-fn work_area_at(p: (i32, i32)) -> Option<Rect> {
+pub(crate) fn work_area_at(p: (i32, i32)) -> Option<Rect> {
     unsafe {
         let mon = MonitorFromPoint(POINT { x: p.0, y: p.1 }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };

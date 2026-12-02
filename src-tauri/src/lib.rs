@@ -4,6 +4,7 @@ mod config;
 mod dockimg;
 mod emit;
 mod popover;
+mod previews;
 mod services;
 mod settings;
 mod shell;
@@ -139,13 +140,21 @@ pub fn run() {
             shell::start_menu,
             apps::actions::app_click,
             apps::actions::app_action,
-            apps::actions::app_menu_closed
+            apps::actions::app_menu_closed,
+            shell::tray::tray_click,
+            previews::show_previews,
+            previews::hide_previews,
+            previews::set_preview_slots,
+            previews::preview_activate,
+            previews::preview_close,
+            apps::set_app_icon_rects
         ])
         .setup(move |app| {
             // First, so every window finds the snapshot when it loads.
             appearance::publish(app.handle());
             shell::setup(app)?;
             popover::setup(app);
+            previews::setup(app);
             // Release builds only: a dev build must not register its debug exe to start at login.
             #[cfg(not(debug_assertions))]
             settings::init_launch_at_login(app.handle());
@@ -157,6 +166,8 @@ pub fn run() {
             let apps = Arc::new(apps::AppsService::new());
             // Managed so the apps commands can reach its windows and last foreground window.
             app.manage(apps.clone());
+            // After the apps service is managed: it maps a minimizing window to its dock icon.
+            shell::minanim::start(app.handle().clone());
             let registry = services::ServiceRegistry(vec![
                 apps,
                 claude.clone(),

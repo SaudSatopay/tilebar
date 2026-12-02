@@ -9,10 +9,13 @@ pub mod glass;
 pub mod idle;
 pub mod keys;
 pub mod locale;
+pub mod minanim;
 pub mod ms_settings;
 pub mod msgwindow;
 pub mod startup_timing;
 pub mod taskbar;
+pub mod thumbs;
+pub mod tray;
 pub mod watchdog;
 
 use std::sync::{Mutex, PoisonError};

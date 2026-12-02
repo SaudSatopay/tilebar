@@ -212,7 +212,9 @@ impl Default for Config {
             style: DockStyle::default(),
             clock_24h: None,
             previews: true,
-            minimize_animation: true,
+            // gate pending: off until the D3 gate passes (`spike-minrect.md`); it follows the same
+            // switch as the animation itself, so the Settings toggle never claims what doesn't run.
+            minimize_animation: crate::shell::minanim::GATE_GO,
             claude_auto_renew: true,
             glass_in_screenshots: false,
         }
@@ -563,7 +565,8 @@ mod tests {
         assert_eq!(c.style, DockStyle::Glass);
         assert_eq!(c.clock_24h, None);
         assert!(c.previews);
-        assert!(c.minimize_animation);
+        // gate pending: the default follows the D3 gate (off until it passes).
+        assert_eq!(c.minimize_animation, crate::shell::minanim::GATE_GO);
         assert!(c.claude_auto_renew);
         assert!(!c.glass_in_screenshots);
         assert!(c.launch_at_login);

@@ -170,6 +170,53 @@ export function appMenuClosed(): Promise<void> {
   return invoke<void>('app_menu_closed');
 }
 
+/**
+ * The tray button: opens Windows' own hidden-icons panel next to `anchor` (the tile's rect in
+ * dock-window CSS px), or closes it when it is open.
+ */
+export function trayClick(anchor: AnchorRect): Promise<void> {
+  return invoke<void>('tray_click', { anchor });
+}
+
+/**
+ * Opens the hover previews of app `key` above `anchor` (its icon's rect in dock-window CSS px), or
+ * switches them to it. Rust does nothing for an app without windows, or with previews turned off.
+ */
+export function showPreviews(key: string, anchor: AnchorRect): Promise<void> {
+  return invoke<void>('show_previews', { key, anchor });
+}
+
+/** Closes the hover previews (a no-op when closed). */
+export function hidePreviews(): Promise<void> {
+  return invoke<void>('hide_previews');
+}
+
+/**
+ * The preview window's thumbnail boxes: `[hwnd, rect]` pairs, rects in preview-window CSS px.
+ * Rust draws each window's live thumbnail there, and shows the window on the first report.
+ */
+export function setPreviewSlots(slots: Array<[number, AnchorRect]>): Promise<void> {
+  return invoke<void>('set_preview_slots', { slots });
+}
+
+/** A preview card was clicked: bring that window to the front and close the previews. */
+export function previewActivate(hwnd: number): Promise<void> {
+  return invoke<void>('preview_activate', { hwnd });
+}
+
+/** A preview card's × was clicked: ask that window to close, as its own close button would. */
+export function previewClose(hwnd: number): Promise<void> {
+  return invoke<void>('preview_close', { hwnd });
+}
+
+/**
+ * Where the app icons are, for the minimize animation: `['', visible apps area]` then
+ * `[app key, icon rect]` pairs, in dock-window CSS px. Sent at most once per animation frame.
+ */
+export function setAppIconRects(rects: Array<[string, AnchorRect]>): Promise<void> {
+  return invoke<void>('set_app_icon_rects', { rects });
+}
+
 /** Toggles the Windows Start menu. */
 export function startMenu(): Promise<void> {
   return invoke<void>('start_menu');
@@ -207,4 +254,11 @@ export const cmd = {
   appAction,
   appMenuClosed,
   startMenu,
+  trayClick,
+  showPreviews,
+  hidePreviews,
+  setPreviewSlots,
+  previewActivate,
+  previewClose,
+  setAppIconRects,
 };

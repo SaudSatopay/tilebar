@@ -7,6 +7,7 @@ import dayProgress from './day-progress';
 import nowPlaying from './now-playing';
 import quickToggles from './quick-toggles';
 import screenTime from './screen-time';
+import tray from './tray';
 import type { WidgetDef } from './types';
 
 // Each def is typed by its own payload; the registry stores them erased to `unknown`.
@@ -20,6 +21,7 @@ const all = [
   screenTime,
   claudeUsage,
   clockWeather,
+  tray,
 ] as WidgetDef[];
 
 export const registry: Record<string, WidgetDef> = Object.fromEntries(all.map((w) => [w.id, w]));
@@ -27,7 +29,7 @@ export const registry: Record<string, WidgetDef> = Object.fromEntries(all.map((w
 /**
  * Mirrors Rust `Config::default_layout()`. The dock renders the layout from Rust (`dock:layout`,
  * `get_layout`); this is only its fallback when that can't be read, and the mock-mode layout.
- * Ids with no registered widget (the tray until its widget lands) are skipped.
+ * Ids with no registered widget are skipped.
  */
 export const DEFAULT_LAYOUT: readonly string[] = [
   'battery',

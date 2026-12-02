@@ -29,6 +29,11 @@ pub fn group_windows<'a>(pinned: &[PinnedApp], windows: &'a [TrackedWindow], key
     groups(pinned, windows).into_iter().find(|g| same(&g.key, key)).map(|g| g.windows).unwrap_or_default()
 }
 
+/// The key of the item holding window `hwnd` (same grouping as [`build_items`]), if it is tracked.
+pub fn item_key_of(pinned: &[PinnedApp], windows: &[TrackedWindow], hwnd: isize) -> Option<String> {
+    groups(pinned, windows).into_iter().find(|g| g.windows.iter().any(|w| w.hwnd == hwnd)).map(|g| g.key)
+}
+
 struct Group<'a> {
     key: String,
     name: String,
@@ -138,6 +143,19 @@ mod tests {
     }
     fn keys(items: &[AppItem]) -> Vec<&str> {
         items.iter().map(|i| i.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_window_maps_to_the_key_of_the_item_holding_it() {
+        let code = r"c:\code.exe";
+        let pins = [pin("code", LaunchTarget::Path(r"C:\code.exe".into()))];
+        let windows = [win(1, code, Some(code)), win(2, "Other.App", None)];
+        // Under its pin: the pin's id, which the dock's icon carries.
+        assert_eq!(item_key_of(&pins, &windows, 1).as_deref(), Some("code"));
+        // Unpinned: its app key.
+        assert_eq!(item_key_of(&pins, &windows, 2).as_deref(), Some("Other.App"));
+        // Not tracked: none.
+        assert_eq!(item_key_of(&pins, &windows, 3), None);
     }
 
     #[test]

@@ -1,23 +1,32 @@
-import { useState, type WheelEvent } from 'react';
+import { useRef, useState, type WheelEvent } from 'react';
 import { cmd } from '../../lib/ipc';
+import type { PreviewHover } from '../../previews/hover';
+import { anchorOf, usePreviewHover } from '../../previews/usePreviewHover';
 import t from '../tile.module.css';
+import { useIconRects } from './iconRects';
 import { showAppMenu } from './menu';
 import s from './Tile.module.css';
 import type { AppItem, AppsState } from './types';
 
+const NO_ITEMS: AppItem[] = [];
+
 /**
  * The Start button, then pinned apps and open windows (spec §5.4). When the dock runs out of
- * room the apps scroll sideways; the Start button stays put.
+ * room the apps scroll sideways; the Start button stays put. Hovering an app with windows opens
+ * its live previews (v2 spec §5.8); the icons' rects go to Rust for the minimize animation (§5.7).
  */
 export function Tile({ data }: { data: AppsState | undefined }) {
-  const items = data?.items ?? [];
+  const items = data?.items ?? NO_ITEMS;
+  const hover = usePreviewHover(items);
+  const scroller = useRef<HTMLDivElement>(null);
+  useIconRects(scroller, items.map((i) => i.key).join('|'));
   return (
     <div className={s.apps} data-state={data ? undefined : 'placeholder'}>
       <StartButton />
       {items.length > 0 && (
-        <div className={s.scroller} data-apps-scroll="" onWheel={scrollSideways}>
+        <div ref={scroller} className={s.scroller} data-apps-scroll="" onWheel={scrollSideways}>
           {items.map((item) => (
-            <AppButton key={item.key} item={item} />
+            <AppButton key={item.key} item={item} hover={hover} />
           ))}
         </div>
       )}
@@ -40,14 +49,18 @@ export function StartButton() {
   );
 }
 
-function AppButton({ item }: { item: AppItem }) {
+function AppButton({ item, hover }: { item: AppItem; hover: PreviewHover }) {
   return (
     <button
       type="button"
       className={`${t.bare} ${s.app}`}
       aria-label={item.name}
-      title={item.name}
+      // Apps with windows get the hover previews instead of the name tooltip, which would cover them.
+      title={item.window_count > 0 ? undefined : item.name}
+      data-app-key={item.key}
       data-active={item.active ? 'true' : undefined}
+      onPointerEnter={(e) => hover.enterIcon(item.key, anchorOf(e.currentTarget), item.window_count)}
+      onPointerLeave={() => hover.leaveIcon()}
       onClick={() => cmd.appClick(item.key).catch(warn('app_click'))}
       onContextMenu={(e) => {
         e.preventDefault();

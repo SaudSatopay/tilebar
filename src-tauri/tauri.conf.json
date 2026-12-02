@@ -41,6 +41,22 @@
         "visible": false,
         "width": 320,
         "height": 240
+      },
+      {
+        "label": "preview",
+        "title": "Tilebar previews",
+        "url": "index.html",
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "resizable": false,
+        "shadow": false,
+        "focus": false,
+        "focusable": false,
+        "visible": false,
+        "width": 668,
+        "height": 176
       }
     ],
     "security": {
