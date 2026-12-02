@@ -49,6 +49,51 @@ pub fn top_level_keys(json: &str) -> Vec<String> {
     }
 }
 
+fn json_type(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Object(_) => "object".into(),
+        serde_json::Value::Array(a) => format!("array[{}]", a.len()),
+        serde_json::Value::Number(_) => "number".into(),
+        serde_json::Value::String(_) => "string".into(),
+        serde_json::Value::Bool(_) => "bool".into(),
+        serde_json::Value::Null => "null".into(),
+    }
+}
+
+/// Key names and JSON types of `v`, recursing `depth` more levels into objects and arrays.
+/// Never emits a value (no numbers, strings or booleans); array lengths are the only counts.
+pub fn describe_shape(v: &serde_json::Value, depth: usize) -> String {
+    let t = json_type(v);
+    if depth == 0 {
+        return t;
+    }
+    match v {
+        serde_json::Value::Object(m) if !m.is_empty() => {
+            let inner: Vec<String> = m.iter().map(|(k, c)| format!("{k}: {}", describe_shape(c, depth - 1))).collect();
+            format!("{t}{{{}}}", inner.join(", "))
+        }
+        serde_json::Value::Array(a) if !a.is_empty() => format!("{t}[{}]", describe_shape(&a[0], depth - 1)),
+        _ => t,
+    }
+}
+
+const FOCUS_KEYS: [&str; 6] = ["five_hour", "seven_day", "limits", "seven_day_opus", "seven_day_sonnet", "message_limit"];
+
+/// Structure-only dump of a usage response: every top-level key with its type, and the focus
+/// keys expanded to depth 4. Empty for a body that is not JSON.
+pub fn describe_usage_shape(json: &str) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(json) else {
+        return "not JSON".into();
+    };
+    let mut out = format!("top level: {}", describe_shape(&v, 1));
+    for k in FOCUS_KEYS {
+        if let Some(c) = v.get(k) {
+            out.push_str(&format!("; {k}: {}", describe_shape(c, 4)));
+        }
+    }
+    out
+}
+
 /// Outcome of one request.
 #[derive(Debug, PartialEq)]
 pub enum FetchResult {
@@ -128,6 +173,28 @@ mod tests {
         assert!(parse_usage("not json").is_err());
         assert!(parse_usage(r#"{"five_hour":null,"seven_day":null}"#).is_err());
         assert!(parse_usage(r#"{"five_hour":{"utilization":1,"resets_at":"nope"},"seven_day":{"utilization":1,"resets_at":"2026-10-13T09:00:00Z"}}"#).is_err());
+    }
+
+    #[test]
+    fn describe_shape_has_no_values() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"a":"SECRETVALUE","b":12345,"c":true,"d":null,"e":[{"x":"SECRETVALUE","y":12345.5}],
+                "f":{"g":{"h":{"i":{"j":"SECRETVALUE"}}}}}"#,
+        )
+        .unwrap();
+        let s = describe_shape(&v, 4);
+        for bad in ["SECRETVALUE", "12345", "true"] {
+            assert!(!s.contains(bad), "{s}");
+        }
+        for want in ["a: string", "b: number", "c: bool", "d: null", "array[1]", "x: string", "g: object"] {
+            assert!(s.contains(want), "{s}");
+        }
+        // depth limit: "j" is five levels down from the root
+        assert!(!s.contains("j:"), "{s}");
+        let u = describe_usage_shape(r#"{"five_hour":{"utilization":12345,"resets_at":"SECRETVALUE"},"other":"SECRETVALUE"}"#);
+        assert!(!u.contains("SECRETVALUE") && !u.contains("12345"), "{u}");
+        assert!(u.contains("utilization: number") && u.contains("other: string"), "{u}");
+        assert_eq!(describe_usage_shape("SECRETVALUE"), "not JSON");
     }
 
     #[test]

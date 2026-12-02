@@ -26,7 +26,7 @@ use crate::shell::idle::idle_ms;
 use credentials::{CredStatus, RENEW_GRACE_MS, read_credentials, renewable_in, renewal_due};
 use oauth::{HttpTokenClient, RefreshError, RenewBackoff, TokenHttp, refresh_scoped};
 use tokens::{TokenScanner, display_model};
-use usage::{FetchResult, HttpFetcher, Limit, UsageFetcher, parse_usage, top_level_keys};
+use usage::{FetchResult, HttpFetcher, Limit, UsageFetcher, describe_usage_shape, parse_usage, top_level_keys};
 use writeback::{TokenSet, WriteError, kept_tokens, patch_credentials, recover_leftovers, write_unless_superseded};
 
 const EVENT: &str = "widget:claude-usage";
@@ -135,11 +135,17 @@ fn poll_inner(
             Err(e) => {
                 // Shape only: never the values.
                 tracing::warn!("claude usage response not understood ({e:#}); top-level keys: {:?}", top_level_keys(&body));
+                if !SHAPE_LOGGED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!("claude usage response shape (names and types only): {}", describe_usage_shape(&body));
+                }
                 (keep(ClaudeStatus::Error), false)
             }
         },
     }
 }
+
+/// The shape dump is logged once per process run.
+static SHAPE_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What one renewal attempt did.
 #[derive(Debug, PartialEq, Eq)]
