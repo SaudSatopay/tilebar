@@ -29,16 +29,17 @@
 //! it. Results go in the log.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
     MONITOR_DEFAULTTOPRIMARY,
@@ -47,7 +48,9 @@ use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowPlacement, GetWindowRect,
+    IsIconic, IsWindow, MsgWaitForMultipleObjectsEx, HSHELL_HIGHBIT, HSHELL_WINDOWACTIVATED, HSHELL_WINDOWDESTROYED,
+    MWMO_INPUTAVAILABLE, QS_ALLINPUT,
     IsWindowVisible, PeekMessageW, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW, SetLayeredWindowAttributes,
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW, ANIMATIONINFO, HSHELL_GETMINRECT, HTTRANSPARENT,
     HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -73,9 +76,17 @@ const RESTORE_SLACK_MS: u64 = 50;
 /// Frame pacing during the held restore: a sleep, not `DwmFlush`, which can stall (display off,
 /// secure desktop) while another app waits on the answer.
 const HOLD_FRAME: Duration = Duration::from_millis(8);
-/// How long a minimize's answer waits for DWM to compose the first frame: one 60 Hz frame. A
-/// sleep, for the same reason as [`HOLD_FRAME`]: the minimizing app waits on the answer.
+/// How long a minimize's answer waits for DWM to compose its first frame: one 60 Hz frame, shared
+/// by a burst of minimizes ([`minimize_answer_wait`]). Spent drawing the other flights, not asleep.
 const FIRST_FRAME_WAIT: Duration = Duration::from_millis(17);
+/// Minimizes answered within this of the previous answer belong to the same burst (Win+M).
+const BURST_GAP: Duration = Duration::from_millis(50);
+/// The animation loop's frame: about two updates per 60 Hz composition, so every composition sees
+/// a new position. Waited with `MsgWaitForMultipleObjectsEx`, which wakes at once for a sent
+/// GETMINRECT, never with `DwmFlush`, which can stall while an app waits on the answer.
+const FRAME: Duration = Duration::from_millis(8);
+/// How many recently active windows keep a thumbnail registered ahead of time.
+const THUMB_CACHE: usize = 8;
 /// Whether the live gate passed (`spike-minrect.md`): the flight reads as "into the icon" and
 /// starts within a frame of Windows' fade. Until then GETMINRECT is never answered outside the
 /// gate, so Windows' own minimize animation plays and the Settings switch has no effect. Go: set
@@ -148,6 +159,125 @@ pub fn fade_out(t: f64) -> u8 {
     if t <= 2.0 / 3.0 { 255 } else { (255.0 * (1.0 - t) * 3.0).round() as u8 }
 }
 
+/// Thumbnails of recently active tracked windows, registered ahead of time and kept invisible
+/// (`DwmRegisterThumbnail` takes ~100 ms, gate run 2), most recent last, at most `cap`. Removals
+/// hand the entries back, so the caller drops (unregisters) them outside the lock.
+pub struct ThumbCache<T> {
+    cap: usize,
+    entries: VecDeque<(isize, T)>,
+}
+
+impl<T> ThumbCache<T> {
+    pub const fn new(cap: usize) -> Self {
+        ThumbCache { cap, entries: VecDeque::new() }
+    }
+
+    pub fn contains(&self, key: isize) -> bool {
+        self.entries.iter().any(|(k, _)| *k == key)
+    }
+
+    pub fn keys(&self) -> Vec<isize> {
+        self.entries.iter().map(|(k, _)| *k).collect()
+    }
+
+    /// Makes `key` the most recent; false if it isn't cached.
+    pub fn touch(&mut self, key: isize) -> bool {
+        match self.entries.iter().position(|(k, _)| *k == key) {
+            Some(i) => {
+                let e = self.entries.remove(i).expect("position is in range");
+                self.entries.push_back(e);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Adds `key` as the most recent; returns what it displaced (an older entry for `key`, and the
+    /// oldest ones beyond `cap`).
+    pub fn insert(&mut self, key: isize, value: T) -> Vec<T> {
+        let mut out = self.retain(|k| k != key);
+        self.entries.push_back((key, value));
+        while self.entries.len() > self.cap {
+            out.extend(self.entries.pop_front().map(|(_, v)| v));
+        }
+        out
+    }
+
+    /// Takes `key`'s entry out (a flight uses it; it comes back with [`ThumbCache::insert`]).
+    pub fn take(&mut self, key: isize) -> Option<T> {
+        let i = self.entries.iter().position(|(k, _)| *k == key)?;
+        self.entries.remove(i).map(|(_, v)| v)
+    }
+
+    /// Keeps the entries `keep` accepts; returns the others.
+    pub fn retain(&mut self, mut keep: impl FnMut(isize) -> bool) -> Vec<T> {
+        let (kept, out): (VecDeque<_>, VecDeque<_>) = self.entries.drain(..).partition(|(k, _)| keep(*k));
+        self.entries = kept;
+        out.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Empties it (stop, or the animation turned off); returns everything.
+    pub fn clear(&mut self) -> Vec<T> {
+        self.entries.drain(..).map(|(_, v)| v).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// What to do when a window becomes active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prereg {
+    /// Register its thumbnail now, off the answer path.
+    Register,
+    /// Already cached: only make it the most recent.
+    Touch,
+    /// Not a window the dock tracks (or the animation is off).
+    Skip,
+}
+
+pub fn preregister_plan(enabled: bool, tracked: bool, cached: bool) -> Prereg {
+    match (enabled && tracked, cached) {
+        (false, _) => Prereg::Skip,
+        (true, true) => Prereg::Touch,
+        (true, false) => Prereg::Register,
+    }
+}
+
+/// The burst a minimize's answer belongs to.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Burst {
+    started: Option<Instant>,
+    last_answer: Option<Instant>,
+}
+
+impl Burst {
+    pub fn answered(&mut self, at: Instant) {
+        self.last_answer = Some(at);
+    }
+}
+
+/// How long to wait before answering a minimize whose first frame was just set (`now`): the full
+/// [`FIRST_FRAME_WAIT`] for the first of a burst, then only what is left of that first wait, so
+/// N windows minimized together (Win+M) cost one frame, not N.
+pub fn minimize_answer_wait(burst: &mut Burst, now: Instant) -> Duration {
+    let same_burst = burst.last_answer.is_some_and(|at| now.saturating_duration_since(at) <= BURST_GAP);
+    if !same_burst || burst.started.is_none() {
+        burst.started = Some(now);
+    }
+    let started = burst.started.unwrap_or(now);
+    (started + FIRST_FRAME_WAIT).saturating_duration_since(now)
+}
+
+/// The animation loop's wait for its next frame, in whole milliseconds rounded up (the unit
+/// `MsgWaitForMultipleObjectsEx` takes): until `last_draw + FRAME`, never more than a frame, 0
+/// when it is due.
+pub fn frame_wait_ms(last_draw: Instant, now: Instant) -> u32 {
+    let left = (last_draw + FRAME).saturating_duration_since(now).min(FRAME);
+    u32::try_from(left.as_micros().div_ceil(1000)).unwrap_or(0)
+}
+
 /// One thumbnail in flight.
 struct Flight {
     /// Tells a held restore's flight apart from the others.
@@ -194,11 +324,36 @@ struct Ctx {
     shown: bool,
     flights: Vec<Flight>,
     next_id: u64,
+    /// The thumbnail worker ([`ThumbJob`]).
+    thumbs: Sender<ThumbJob>,
+    burst: Burst,
+}
+
+/// Work for the thumbnail worker, which keeps [`CACHE`] and does the slow DWM calls (register,
+/// unregister) off the thread that answers GETMINRECT.
+enum ThumbJob {
+    /// A window became active (`HSHELL_WINDOWACTIVATED` / `RUDEAPPACTIVATED`, the shell hook's
+    /// foreground change for top-level windows): pre-register it if tracked.
+    Activated(isize),
+    Destroyed(isize),
+    /// A flight is over: back into the cache (invisible), or dropped if the window is gone.
+    Return(Thumbnail),
+}
+
+/// The pre-registered thumbnails, on the overlay. The worker locks it (briefly, never across a DWM
+/// call); the GETMINRECT path only `try_lock`s it, falling back to registering on a miss.
+static CACHE: Mutex<ThumbCache<Thumbnail>> = Mutex::new(ThumbCache::new(THUMB_CACHE));
+
+fn cache() -> MutexGuard<'static, ThumbCache<Thumbnail>> {
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
 }
+
+/// Not in the `windows` crate: the activation of a fullscreen app (as in `apps/mod.rs`).
+const HSHELL_RUDEAPPACTIVATED: u32 = HSHELL_WINDOWACTIVATED | HSHELL_HIGHBIT;
 
 /// The registered `SHELLHOOK` message id.
 static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
@@ -228,36 +383,128 @@ fn thread_main(app: AppHandle, gate: bool) {
             return;
         }
     };
-    CTX.with(|c| *c.borrow_mut() = Some(Ctx { app, overlay, gate, placed: None, shown: false, flights: Vec::new(), next_id: 0 }));
+    let (thumbs, jobs) = mpsc::channel();
+    let worker_app = app.clone();
+    if let Err(e) = std::thread::Builder::new().name("minanim-thumbs".into()).spawn(move || thumbs_worker(worker_app, overlay, gate, jobs)) {
+        tracing::warn!("minanim: no thumbnail worker ({e}); every flight registers its own");
+    }
+    CTX.with(|c| {
+        *c.borrow_mut() =
+            Some(Ctx { app, overlay, gate, placed: None, shown: false, flights: Vec::new(), next_id: 0, thumbs: thumbs.clone(), burst: Burst::default() })
+    });
     prewarm_overlay(overlay);
+    // The window in front now gets its thumbnail ready too.
+    let _ = thumbs.send(ThumbJob::Activated(unsafe { GetForegroundWindow() }.0 as isize));
     if !unsafe { RegisterShellHookWindow(HWND(hook as _)) }.as_bool() {
         tracing::error!("minanim: RegisterShellHookWindow failed; minimize animation off");
         return;
     }
     tracing::info!("minanim: ready (hook 0x{hook:X}, overlay 0x{overlay:X})");
     let mut msg = MSG::default();
+    let mut last_draw = Instant::now();
     loop {
         if animating() {
-            // One frame: handle what arrived (a GETMINRECT may add a flight), draw, then wait for
-            // DWM's next composition.
+            // Wait for the next frame, or less if a message comes: a sent GETMINRECT wakes the
+            // wait at once and is answered by the PeekMessageW below, never behind a frame.
+            let wait = frame_wait_ms(last_draw, Instant::now());
+            if wait > 0 {
+                let _ = unsafe { MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+            }
             while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
                 if msg.message == WM_QUIT {
+                    stop();
                     return;
                 }
                 unsafe { DispatchMessageW(&msg) };
             }
-            draw_frame();
-            if unsafe { DwmFlush() }.is_err() {
-                std::thread::sleep(Duration::from_millis(8));
+            if frame_wait_ms(last_draw, Instant::now()) == 0 {
+                draw_frame();
+                last_draw = Instant::now();
             }
         } else {
             // At rest: block until a message comes. GetMessageW returns 0 on WM_QUIT, -1 on error.
             if unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 <= 0 {
+                stop();
                 return;
             }
             unsafe { DispatchMessageW(&msg) };
+            last_draw = Instant::now();
         }
     }
+}
+
+/// The thread is ending: drops the flights and closes the worker's channel, which then drops
+/// every cached thumbnail.
+fn stop() {
+    let ctx = CTX.with(|c| c.borrow_mut().take());
+    drop(ctx);
+}
+
+/// The thumbnail worker: pre-registers (invisible) the thumbnail of each tracked window that
+/// becomes active, keeps the [`THUMB_CACHE`] most recent, drops those of destroyed or untracked
+/// windows, takes flights' thumbnails back, and empties the cache when the animation is off and
+/// when it stops (the channel closes).
+fn thumbs_worker(app: AppHandle, overlay: isize, gate: bool, jobs: Receiver<ThumbJob>) {
+    let tracked = |hwnd: isize| app.try_state::<Arc<AppsService>>().is_some_and(|a| a.try_item_key_of(hwnd).is_some());
+    let enabled = || gate || app.state::<Mutex<Config>>().lock().unwrap_or_else(PoisonError::into_inner).minimize_animation;
+    for job in jobs {
+        let dropped: Vec<Thumbnail> = match job {
+            ThumbJob::Activated(hwnd) => {
+                let enabled = enabled();
+                if !enabled {
+                    cache().clear()
+                } else {
+                    // Prune first: windows gone or no longer tracked.
+                    let stale: Vec<isize> = cache().keys().into_iter().filter(|&k| !alive(k) || !tracked(k)).collect();
+                    let mut out = cache().retain(|k| !stale.contains(&k));
+                    let plan = {
+                        let mut c = cache();
+                        let plan = preregister_plan(enabled, hwnd != 0 && tracked(hwnd), c.contains(hwnd));
+                        if plan == Prereg::Touch {
+                            c.touch(hwnd);
+                        }
+                        plan
+                    };
+                    if plan == Prereg::Register {
+                        // The slow call, with no lock held.
+                        match Thumbnail::register(HWND(overlay as _), HWND(hwnd as _)) {
+                            Ok(t) => {
+                                hide_thumb(&t);
+                                let mut c = cache();
+                                out.extend(c.insert(hwnd, t));
+                                tracing::debug!("minanim: pre-registered 0x{hwnd:X} ({} cached)", c.len());
+                            }
+                            Err(e) => tracing::debug!("minanim: pre-registering 0x{hwnd:X}: {e}"),
+                        }
+                    }
+                    out
+                }
+            }
+            ThumbJob::Destroyed(hwnd) => cache().take(hwnd).into_iter().collect(),
+            ThumbJob::Return(t) => {
+                let hwnd = t.source();
+                if alive(hwnd) && tracked(hwnd) && enabled() {
+                    hide_thumb(&t);
+                    cache().insert(hwnd, t)
+                } else {
+                    vec![t]
+                }
+            }
+        };
+        // Unregistered here, outside the lock.
+        drop(dropped);
+    }
+    let all = cache().clear();
+    drop(all);
+}
+
+fn alive(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { IsWindow(Some(HWND(hwnd as _))) }.as_bool()
+}
+
+/// Keeps a cached thumbnail registered but not drawn.
+fn hide_thumb(t: &Thumbnail) {
+    let _ = t.set(ThumbProps { dest: Rect { left: 0, top: 0, right: 1, bottom: 1 }, source: None, opacity: 0, visible: false });
 }
 
 fn animating() -> bool {
@@ -311,13 +558,29 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
 /// GETMINRECT it leaves alone, goes to `DefWindowProcW` (0: Windows' own animation).
 unsafe extern "system" fn hook_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let shellhook = SHELLHOOK.load(Ordering::Acquire);
-    if shellhook != 0 && msg == shellhook && wp.0 as u32 == HSHELL_GETMINRECT {
-        // Another app's thread waits on this answer: never unwind into it.
-        if catch_unwind(AssertUnwindSafe(|| on_getminrect(lp))).unwrap_or(false) {
-            return LRESULT(1);
+    if shellhook != 0 && msg == shellhook {
+        match wp.0 as u32 {
+            HSHELL_GETMINRECT => {
+                // Another app's thread waits on this answer: never unwind into it.
+                if catch_unwind(AssertUnwindSafe(|| on_getminrect(lp))).unwrap_or(false) {
+                    return LRESULT(1);
+                }
+            }
+            // Posted, with the HWND in lParam: hand them to the thumbnail worker.
+            HSHELL_WINDOWACTIVATED | HSHELL_RUDEAPPACTIVATED => send_thumb_job(ThumbJob::Activated(lp.0)),
+            HSHELL_WINDOWDESTROYED => send_thumb_job(ThumbJob::Destroyed(lp.0)),
+            _ => {}
         }
     }
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+fn send_thumb_job(job: ThumbJob) {
+    CTX.with(|c| {
+        if let Some(c) = c.borrow().as_ref() {
+            let _ = c.thumbs.send(job);
+        }
+    });
 }
 
 /// The window GETMINRECT is about: the HWND at the start of the `SHELLHOOKINFO` that `lp` points
@@ -359,7 +622,10 @@ fn on_getminrect(lp: LPARAM) -> bool {
     }
     let Some(plan) = plan_flight(&app, hwnd, kind, gate) else { return false };
     let planned = Instant::now();
-    let thumb = match Thumbnail::register(HWND(overlay as _), HWND(hwnd as _)) {
+    // Pre-registered when the window was last active, normally; registering here costs ~100 ms.
+    let cached = CACHE.try_lock().ok().and_then(|mut c| c.take(hwnd));
+    let was_cached = cached.is_some();
+    let thumb = match cached.map_or_else(|| Thumbnail::register(HWND(overlay as _), HWND(hwnd as _)), Ok) {
         Ok(t) => t,
         Err(e) => {
             // E.g. an elevated window: Windows' own animation plays.
@@ -368,6 +634,7 @@ fn on_getminrect(lp: LPARAM) -> bool {
         }
     };
     let registered = Instant::now();
+    let thumb_step = if was_cached { "thumbnail cached" } else { "thumbnail registered" };
     let origin = (plan.monitor.left, plan.monitor.top);
     let duration = Duration::from_millis(if kind == Transition::Restore { RESTORE_MS } else { MINIMIZE_MS });
     let id = CTX
@@ -394,17 +661,26 @@ fn on_getminrect(lp: LPARAM) -> bool {
     let us = |t: Instant, since: Instant| t.saturating_duration_since(since).as_micros();
     if kind == Transition::Minimize {
         // Answer once the first frame is on screen: the real window vanishes under its thumbnail.
-        std::thread::sleep(FIRST_FRAME_WAIT);
+        // A burst shares one wait, and the other flights keep moving meanwhile.
+        let now = Instant::now();
+        let wait = CTX.with(|c| c.borrow_mut().as_mut().map_or(FIRST_FRAME_WAIT, |c| minimize_answer_wait(&mut c.burst, now)));
+        draw_for(wait);
+        CTX.with(|c| {
+            if let Some(c) = c.borrow_mut().as_mut() {
+                c.burst.answered(Instant::now());
+            }
+        });
         if gate {
             tracing::info!(
-                "minanim gate: GETMINRECT 0x{hwnd:X} minimize {:?} -> {:?}: plan {} us, thumbnail {} us, first frame {} us, \
-                 overlay shown {} us, composed and answered {} us after arrival",
+                "minanim gate: GETMINRECT 0x{hwnd:X} minimize {:?} -> {:?}: plan {} us, {thumb_step} {} us, first frame {} us, \
+                 overlay shown {} us, waited {} us, answered {} us after arrival",
                 plan.from,
                 plan.to,
                 us(planned, arrived),
                 us(registered, planned),
                 us(first_frame, registered),
                 us(shown, first_frame),
+                wait.as_micros(),
                 arrived.elapsed().as_micros()
             );
         }
@@ -412,7 +688,7 @@ fn on_getminrect(lp: LPARAM) -> bool {
         hold_restore(id, duration);
         if gate {
             tracing::info!(
-                "minanim gate: GETMINRECT 0x{hwnd:X} restore {:?} -> {:?}: plan {} us, thumbnail {} us, first frame {} us, \
+                "minanim gate: GETMINRECT 0x{hwnd:X} restore {:?} -> {:?}: plan {} us, {thumb_step} {} us, first frame {} us, \
                  overlay shown {} us; answered {} ms after arrival",
                 plan.from,
                 plan.to,
@@ -446,6 +722,20 @@ fn hold_restore(id: u64, duration: Duration) {
     }
 }
 
+/// Keeps drawing every flight for `d` (≤ a frame), in short sleeps: the wait before a minimize's
+/// answer, during which the other flights must not freeze.
+fn draw_for(d: Duration) {
+    let until = Instant::now() + d;
+    loop {
+        draw_frame();
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(4)));
+    }
+}
+
 fn remove_flight(id: u64) {
     let (removed, empty, overlay) = CTX.with(|c| {
         let mut c = c.borrow_mut();
@@ -453,7 +743,9 @@ fn remove_flight(id: u64) {
         let removed = c.flights.iter().position(|f| f.id == id).map(|i| c.flights.remove(i));
         (removed, c.flights.is_empty(), c.overlay)
     });
-    drop(removed);
+    if let Some(f) = removed {
+        send_thumb_job(ThumbJob::Return(f.thumb));
+    }
     if empty {
         hide_overlay(overlay);
     }
@@ -631,14 +923,18 @@ fn hide_overlay(overlay: isize) {
 /// Draws every flight's frame; drops (unregisters) the finished ones and hides the overlay when
 /// none is left.
 fn draw_frame() {
-    let Some((mut flights, overlay, placed)) =
+    let Some((flights, overlay, placed)) =
         CTX.with(|c| c.borrow_mut().as_mut().map(|c| (std::mem::take(&mut c.flights), c.overlay, c.placed)))
     else {
         return;
     };
     let origin = placed.map_or((0, 0), |m| (m.left, m.top));
     let now = Instant::now();
-    flights.retain(|f| f.draw(now, origin));
+    let (alive, done): (Vec<Flight>, Vec<Flight>) = flights.into_iter().partition(|f| f.draw(now, origin));
+    let mut flights = alive;
+    for f in done {
+        send_thumb_job(ThumbJob::Return(f.thumb));
+    }
     let empty = CTX.with(|c| {
         let mut c = c.borrow_mut();
         let Some(c) = c.as_mut() else { return true };
@@ -723,6 +1019,94 @@ mod tests {
     #[test]
     fn should_answer_false_when_animation_effects_off() {
         assert!(!should_answer(true, true, true, true, false));
+    }
+
+    /// A cache entry standing in for a `Thumbnail` (which needs DWM).
+    #[derive(Debug, PartialEq)]
+    struct Entry(isize);
+
+    #[test]
+    fn foreground_window_thumbnail_is_preregistered() {
+        let mut cache = ThumbCache::new(THUMB_CACHE);
+        // A tracked window becomes active: register its thumbnail now (the worker, off the answer path).
+        assert_eq!(preregister_plan(true, true, cache.contains(7)), Prereg::Register);
+        assert!(cache.insert(7, Entry(7)).is_empty());
+        // Active again later: already there, only made the most recent.
+        assert_eq!(preregister_plan(true, true, cache.contains(7)), Prereg::Touch);
+        // Untracked windows (the desktop, a tool window) and a disabled animation: nothing.
+        assert_eq!(preregister_plan(true, false, false), Prereg::Skip);
+        assert_eq!(preregister_plan(false, true, false), Prereg::Skip);
+        // GETMINRECT takes it instead of registering (~100 ms).
+        assert_eq!(cache.take(7), Some(Entry(7)));
+        assert!(!cache.contains(7), "in flight");
+        // The flight is over: back in the cache for the restore.
+        assert!(cache.insert(7, Entry(7)).is_empty());
+        assert_eq!(cache.take(7), Some(Entry(7)));
+        assert_eq!(cache.take(8), None, "a miss: register at GETMINRECT");
+    }
+
+    #[test]
+    fn lru_evicts_oldest_and_destroyed() {
+        let mut cache = ThumbCache::new(8);
+        for k in 1..=8 {
+            assert!(cache.insert(k, Entry(k)).is_empty());
+        }
+        // A ninth evicts the least recently active.
+        assert_eq!(cache.insert(9, Entry(9)), vec![Entry(1)]);
+        // Active again: no longer the oldest.
+        assert!(cache.touch(2));
+        assert_eq!(cache.insert(10, Entry(10)), vec![Entry(3)]);
+        assert_eq!(cache.len(), 8);
+        // Destroyed (HSHELL_WINDOWDESTROYED): handed back to be unregistered.
+        assert_eq!(cache.take(5), Some(Entry(5)));
+        // No longer tracked or gone: pruned.
+        assert_eq!(cache.retain(|k| k != 6 && k != 7), vec![Entry(6), Entry(7)]);
+        assert_eq!(cache.keys(), vec![4, 8, 9, 2, 10]);
+        // Re-inserting a key replaces its entry rather than duplicating it.
+        assert_eq!(cache.insert(4, Entry(4)), vec![Entry(4)]);
+        assert_eq!(cache.keys(), vec![8, 9, 2, 10, 4]);
+    }
+
+    #[test]
+    fn cache_cleared_on_stop() {
+        let mut cache = ThumbCache::new(8);
+        for k in 1..=3 {
+            cache.insert(k, Entry(k));
+        }
+        assert_eq!(cache.clear(), vec![Entry(1), Entry(2), Entry(3)], "every thumbnail handed back to be unregistered");
+        assert_eq!(cache.len(), 0);
+        assert!(!cache.contains(1));
+    }
+
+    #[test]
+    fn burst_of_minimizes_does_not_serialize_17ms_each() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut burst = Burst::default();
+        // Win+M: five windows, each GETMINRECT arriving right after the previous answer.
+        let mut now = t0;
+        let mut total = Duration::ZERO;
+        for _ in 0..5 {
+            let wait = minimize_answer_wait(&mut burst, now);
+            total += wait;
+            now += wait;
+            burst.answered(now);
+            now += ms(1);
+        }
+        assert_eq!(total, FIRST_FRAME_WAIT, "one frame for the whole burst, not 5 × 17 ms");
+        // A lone minimize later: its own full wait.
+        assert_eq!(minimize_answer_wait(&mut burst, now + ms(500)), FIRST_FRAME_WAIT);
+    }
+
+    #[test]
+    fn the_loop_never_waits_more_than_a_frame() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(frame_wait_ms(t0, t0), 8);
+        assert_eq!(frame_wait_ms(t0, t0 + Duration::from_micros(3500)), 5, "rounded up");
+        assert_eq!(frame_wait_ms(t0, t0 + ms(8)), 0, "due");
+        assert_eq!(frame_wait_ms(t0, t0 + ms(40)), 0, "overdue: draw now");
+        assert_eq!(frame_wait_ms(t0 + ms(100), t0), 8, "never more than one frame");
     }
 
     #[test]

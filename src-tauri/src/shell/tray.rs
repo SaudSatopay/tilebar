@@ -38,8 +38,9 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORIN
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationInvokePattern, SetWinEventHook,
-    TreeScope_Descendants, UnhookWinEvent, HWINEVENTHOOK, UIA_ClassNamePropertyId, UIA_InvokePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationElementArray, IUIAutomationInvokePattern,
+    SetWinEventHook, TreeScope_Children, TreeScope_Descendants, UnhookWinEvent, HWINEVENTHOOK, UIA_ClassNamePropertyId,
+    UIA_InvokePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
@@ -75,6 +76,9 @@ const PANEL_WAIT_MS: u32 = 1000;
 /// A panel that hid this recently was closed by the press of the click being handled (Windows
 /// closes it on an outside press): the click leaves it closed instead of reopening it.
 const PRESS_CLOSED: Duration = Duration::from_millis(400);
+/// A click this soon after the last press ended is dropped: that press's hide may still be on its
+/// way to Explorer, so the tray could look visible and the click take the wrong path.
+const CLICK_DEBOUNCE: Duration = Duration::from_millis(300);
 
 /// Top-left corner (screen px) for Windows' panel of size `panel`, centered on the tray `tile`,
 /// `gap` away from it (above for a bottom dock, below for a top dock), kept inside `monitor`.
@@ -102,10 +106,43 @@ fn click_plan(panel_visible: bool, hidden_ago: Option<Duration>) -> ClickPlan {
     }
 }
 
-/// Index of the chevron among the tray's [`CHEVRON_CLASS`] buttons (their names, in tree order):
-/// the first named like "Show Hidden Icons", else the first (localized Windows).
-fn pick_chevron(names: &[String]) -> Option<usize> {
-    names.iter().position(|n| n.to_lowercase().contains("hidden icons")).or((!names.is_empty()).then_some(0))
+/// What one chevron search saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pick {
+    /// The button to press (index among the tray's [`CHEVRON_CLASS`] buttons).
+    Chevron(usize),
+    /// The search completed and found no button at all.
+    NoButtons,
+    /// A button's name couldn't be read (a timeout) and no readable one is the chevron: it might
+    /// be the unreadable one, so nothing is pressed.
+    Unsure,
+}
+
+/// The chevron among the tray's [`CHEVRON_CLASS`] buttons, by their names in tree order (`None`:
+/// the name couldn't be read): the first named like "Show Hidden Icons"; else, only if every name
+/// was read, the first button (localized Windows, the spike's finding). An unread name never lets
+/// another button be pressed.
+fn pick_chevron(names: &[Option<String>]) -> Pick {
+    let named = names.iter().position(|n| n.as_deref().is_some_and(|n| n.to_lowercase().contains("hidden icons")));
+    match named {
+        Some(i) => Pick::Chevron(i),
+        None if names.is_empty() => Pick::NoButtons,
+        None if names.iter().any(Option::is_none) => Pick::Unsure,
+        None => Pick::Chevron(0),
+    }
+}
+
+/// Whether a press that gave up after `last` (the last search's pick; `None`: a call in it failed
+/// or timed out) found the chevron really missing, which is remembered: the search completed, the
+/// tray's tree was `populated`, and there was no button. A timeout or a cold tree is not.
+fn really_missing(last: Option<Pick>, populated: bool) -> bool {
+    last == Some(Pick::NoButtons) && populated
+}
+
+/// Whether a click at `now` is dropped because the last press ended less than
+/// [`CLICK_DEBOUNCE`] ago.
+fn debounced(last_press: Option<Instant>, now: Instant) -> bool {
+    last_press.is_some_and(|at| now.saturating_duration_since(at) < CLICK_DEBOUNCE)
 }
 
 /// The next step of the chevron search, given the press time `left` and whether this attempt
@@ -187,13 +224,15 @@ fn press_chevron(steps: &impl ChevronSteps) -> anyhow::Result<()> {
     }
     let found = steps.hidden_state().context("Shell_TrayWnd is hidden, but not by the dock")?;
     let moved_from = steps.move_offscreen(tray)?;
-    let _suspension = taskbar::suspend_guard();
+    let suspension = taskbar::suspend_guard();
     debug_assert!(taskbar::guard_suspended(), "the guard must not re-hide the tray mid-press");
     let deadline = Instant::now() + PRESS_CAP;
     steps.show(tray);
     let _cleanup = OnDrop(|| {
         if steps.still_hidden(found) {
             steps.hide(tray);
+            // Its hide is posted: the resume needn't hide (and log) it again.
+            suspension.hides(tray);
         }
         if let Some(r) = moved_from {
             steps.put_back(tray, r);
@@ -210,6 +249,8 @@ struct Uia {
     timeouts: Option<IUIAutomation2>,
     /// `ClassName == SystemTray.NormalButton`.
     chevron_class: IUIAutomationCondition,
+    /// Matches anything: is the tray's tree populated at all?
+    any: IUIAutomationCondition,
 }
 
 impl Uia {
@@ -218,10 +259,18 @@ impl Uia {
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.context("creating UI Automation")?;
         let timeouts = automation.cast::<IUIAutomation2>().ok();
         let chevron_class = unsafe { automation.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(CHEVRON_CLASS)) }?;
-        Ok(Uia { automation, timeouts, chevron_class })
+        let any = unsafe { automation.CreateTrueCondition() }?;
+        Ok(Uia { automation, timeouts, chevron_class, any })
     }
 
-    /// Caps the next UI Automation calls at the press time `left`.
+    /// Caps the next UI Automation call at the press time left before `deadline`; `None` once
+    /// there is none. Called before every cross-process call, so no single call can run past it.
+    fn limit_until(&self, deadline: Instant) -> Option<()> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        (!left.is_zero()).then(|| self.limit(left))
+    }
+
+    /// Caps the next UI Automation calls at `left`.
     fn limit(&self, left: Duration) {
         if let Some(t) = &self.timeouts {
             let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(UIA_MIN_TIMEOUT_MS);
@@ -328,27 +377,49 @@ impl ChevronSteps for Win32Steps {
         let uia = UIA.with(|u| u.borrow().clone()).context("UI Automation isn't ready")?;
         let started = Instant::now();
         loop {
-            uia.limit(deadline.saturating_duration_since(Instant::now()));
-            let root = unsafe { uia.automation.ElementFromHandle(HWND(tray as _)) }.context("UI Automation: Shell_TrayWnd")?;
-            let found = unsafe { root.FindAll(TreeScope_Descendants, &uia.chevron_class) }.context("UI Automation: FindAll")?;
-            let n = unsafe { found.Length() }?;
-            let names: Vec<String> = (0..n)
-                .map(|i| unsafe { found.GetElement(i).and_then(|e| e.CurrentName()) }.map(|b| b.to_string()).unwrap_or_default())
-                .collect();
-            let chevron = pick_chevron(&names);
-            match attempt_plan(deadline.saturating_duration_since(Instant::now()), chevron.is_some()) {
-                Attempt::Invoke => {
-                    let i = chevron.unwrap_or(0);
-                    uia.limit(deadline.saturating_duration_since(Instant::now()));
+            // One search, each call capped at the time left (`?` on the cap: out of time).
+            let search = || -> Option<(Pick, IUIAutomationElementArray, Vec<Option<String>>, bool)> {
+                uia.limit_until(deadline)?;
+                let root = unsafe { uia.automation.ElementFromHandle(HWND(tray as _)) }.ok()?;
+                uia.limit_until(deadline)?;
+                let found = unsafe { root.FindAll(TreeScope_Descendants, &uia.chevron_class) }.ok()?;
+                let n = unsafe { found.Length() }.ok()?;
+                let names: Vec<Option<String>> = (0..n)
+                    .map(|i| {
+                        uia.limit_until(deadline)?;
+                        unsafe { found.GetElement(i).and_then(|e| e.CurrentName()) }.ok().map(|b| b.to_string())
+                    })
+                    .collect();
+                let pick = pick_chevron(&names);
+                let populated = pick == Pick::NoButtons
+                    && uia.limit_until(deadline).is_some()
+                    && unsafe { root.FindFirst(TreeScope_Children, &uia.any) }.is_ok();
+                Some((pick, found, names, populated))
+            };
+            let result = search();
+            let last = result.as_ref().map(|r| r.0);
+            let populated = result.as_ref().is_some_and(|r| r.3);
+            let left = deadline.saturating_duration_since(Instant::now());
+            match (attempt_plan(left, matches!(last, Some(Pick::Chevron(_)))), result) {
+                (Attempt::Invoke, Some((Pick::Chevron(i), found, names, _))) => {
+                    uia.limit_until(deadline).context("out of time before the invoke")?;
                     let element = unsafe { found.GetElement(i as i32) }?;
                     let invoke: IUIAutomationInvokePattern = unsafe { element.GetCurrentPatternAs(UIA_InvokePatternId) }?;
                     unsafe { invoke.Invoke() }.context("UI Automation: Invoke")?;
-                    tracing::info!("tray: invoked {:?} ({n} tray button(s)) {} ms after the show", names[i], started.elapsed().as_millis());
+                    tracing::info!(
+                        "tray: invoked {:?} ({} tray button(s)) {} ms after the show",
+                        names[i].as_deref().unwrap_or("?"),
+                        names.len(),
+                        started.elapsed().as_millis()
+                    );
                     return Ok(());
                 }
-                Attempt::Retry => std::thread::sleep(FIND_RETRY),
-                Attempt::GiveUp if chevron.is_none() => return Err(NoChevron.into()),
-                Attempt::GiveUp => anyhow::bail!("found the chevron too late ({} ms after the show)", started.elapsed().as_millis()),
+                (Attempt::Retry, _) => std::thread::sleep(FIND_RETRY),
+                _ if really_missing(last, populated) => return Err(NoChevron.into()),
+                _ => anyhow::bail!(
+                    "no chevron within {} ms (last search: {last:?}); not remembered as missing",
+                    started.elapsed().as_millis()
+                ),
             }
         }
     }
@@ -388,6 +459,8 @@ struct Watch {
     closing: bool,
     /// The Explorer (pid) whose chevron a press last couldn't find, and when.
     no_chevron: Option<(u32, Instant)>,
+    /// When the last press ended ([`CLICK_DEBOUNCE`]).
+    last_press: Option<Instant>,
 }
 
 thread_local! {
@@ -416,6 +489,10 @@ pub fn tray_click(app: AppHandle, anchor: AnchorRect) {
 
 /// One click, on the shell message thread.
 fn on_click(app: &AppHandle, tile: Rect, edge: Edge, gap: i32) {
+    if WATCH.with(|w| debounced(w.borrow().last_press, Instant::now())) {
+        tracing::debug!("tray: click right after a press; dropped");
+        return;
+    }
     let steps = Win32Steps;
     let pid = steps.tray().map(window_pid).unwrap_or(0);
     let visible = pid != 0 && find_panel(pid).is_some_and(|p| unsafe { IsWindowVisible(HWND(p as _)) }.as_bool());
@@ -424,7 +501,9 @@ fn on_click(app: &AppHandle, tile: Rect, edge: Edge, gap: i32) {
         ClickPlan::Leave => tracing::info!("tray: the press closed the panel; leaving it closed"),
         ClickPlan::Close => {
             WATCH.with(|w| w.borrow_mut().closing = true);
-            if let Err(e) = press_chevron(&steps) {
+            let pressed = press_chevron(&steps);
+            WATCH.with(|w| w.borrow_mut().last_press = Some(Instant::now()));
+            if let Err(e) = pressed {
                 WATCH.with(|w| w.borrow_mut().closing = false);
                 tracing::warn!("tray: closing the hidden-icons panel: {e:#}");
             }
@@ -438,7 +517,9 @@ fn on_click(app: &AppHandle, tile: Rect, edge: Edge, gap: i32) {
             if pid != 0 {
                 watch_panel(pid, Target { tile, monitor: monitor_at(tile).unwrap_or(tile), edge, gap });
             }
-            if let Err(e) = press_chevron(&steps) {
+            let pressed = press_chevron(&steps);
+            WATCH.with(|w| w.borrow_mut().last_press = Some(Instant::now()));
+            if let Err(e) = pressed {
                 stop_watching();
                 if e.downcast_ref::<NoChevron>().is_some() {
                     WATCH.with(|w| w.borrow_mut().no_chevron = Some((pid, Instant::now())));
@@ -821,14 +902,47 @@ mod tests {
         assert_eq!(panel_position(tile, (234, 74), second, Edge::Bottom, 8).0, 1928);
     }
 
+    fn names(v: &[Option<&str>]) -> Vec<Option<String>> {
+        v.iter().map(|n| n.map(str::to_string)).collect()
+    }
+
     #[test]
     fn the_chevron_is_the_hidden_icons_button_else_the_first() {
-        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(pick_chevron(&names(&["ENG", "Show Hidden Icons", "Wi-Fi"])), Some(1));
-        assert_eq!(pick_chevron(&names(&["show hidden icons"])), Some(0));
+        assert_eq!(pick_chevron(&names(&[Some("ENG"), Some("Show Hidden Icons"), Some("Wi-Fi")])), Pick::Chevron(1));
+        assert_eq!(pick_chevron(&names(&[Some("show hidden icons")])), Pick::Chevron(0));
         // Localized Windows: the first in tree order (the spike's finding).
-        assert_eq!(pick_chevron(&names(&["Ausgeblendete Symbole einblenden", "DEU"])), Some(0));
-        assert_eq!(pick_chevron(&[]), None);
+        assert_eq!(pick_chevron(&names(&[Some("Ausgeblendete Symbole einblenden"), Some("DEU")])), Pick::Chevron(0));
+        assert_eq!(pick_chevron(&[]), Pick::NoButtons);
+    }
+
+    #[test]
+    fn a_name_that_times_out_never_presses_another_button() {
+        // The unreadable one might be the chevron: press nothing.
+        assert_eq!(pick_chevron(&names(&[None, Some("ENG")])), Pick::Unsure);
+        assert_eq!(pick_chevron(&names(&[Some("ENG"), None])), Pick::Unsure);
+        assert_eq!(pick_chevron(&names(&[None])), Pick::Unsure);
+        // A readable "Hidden Icons" still wins.
+        assert_eq!(pick_chevron(&names(&[None, Some("Show Hidden Icons")])), Pick::Chevron(1));
+        // Unsure isn't something to invoke: the search retries, then gives up.
+        assert_eq!(attempt_plan(Duration::from_millis(100), matches!(Pick::Unsure, Pick::Chevron(_))), Attempt::Retry);
+    }
+
+    #[test]
+    fn chevron_missing_is_remembered_only_after_a_real_not_found() {
+        assert!(really_missing(Some(Pick::NoButtons), true), "searched a populated tree: no button");
+        assert!(!really_missing(Some(Pick::NoButtons), false), "a cold tree, not populated yet");
+        assert!(!really_missing(None, true), "the last search timed out or failed");
+        assert!(!really_missing(Some(Pick::Unsure), true), "a name timed out");
+    }
+
+    #[test]
+    fn a_click_right_after_a_press_is_dropped() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        assert!(debounced(Some(t0), t0 + ms(50)), "the last press's hide may still be in flight");
+        assert!(debounced(Some(t0), t0 + ms(299)));
+        assert!(!debounced(Some(t0), t0 + ms(300)));
+        assert!(!debounced(None, t0));
     }
 
     #[test]

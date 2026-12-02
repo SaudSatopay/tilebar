@@ -11,6 +11,7 @@
 //! path), [`emergency_restore`] (panic hook, `WM_ENDSESSION`) and, from outside the process,
 //! the watchdog (`watchdog.rs`), which calls [`restore`] with the state saved in the config.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -320,7 +321,7 @@ pub fn hidden_mode() -> Option<TaskbarMode> {
 /// button holds it for ~75 ms) and hold it as a local, so every path drops it, unwinding included.
 pub fn suspend_guard() -> GuardSuspension {
     SUSPENSIONS.fetch_add(1, Ordering::SeqCst);
-    GuardSuspension { _private: () }
+    GuardSuspension { hidden_by_holder: RefCell::new(Vec::new()) }
 }
 
 /// Whether a [`GuardSuspension`] is alive.
@@ -333,29 +334,45 @@ pub fn guard_suspended() -> bool {
 /// guard, and nothing else would hide it again.
 #[must_use = "the guard resumes as soon as the suspension is dropped"]
 pub struct GuardSuspension {
-    _private: (),
+    /// Trays the holder has already posted a hide for ([`GuardSuspension::hides`]): their hide may
+    /// not have landed yet, so the resume doesn't hide (and log) them a second time.
+    hidden_by_holder: RefCell<Vec<isize>>,
+}
+
+impl GuardSuspension {
+    /// The holder has posted a hide for `tray` itself.
+    pub fn hides(&self, tray: isize) {
+        self.hidden_by_holder.borrow_mut().push(tray);
+    }
 }
 
 impl Drop for GuardSuspension {
     fn drop(&mut self) {
         if SUSPENSIONS.fetch_sub(1, Ordering::SeqCst) == 1 {
-            rehide_after_suspension();
+            rehide_after_suspension(&self.hidden_by_holder.borrow());
         }
     }
 }
 
 /// The last suspension ended. Only while the guard is on (`HIDING`), so a restore that ran
 /// meanwhile is never undone. Posted (`ShowWindowAsync`): it never waits on Explorer.
-fn rehide_after_suspension() {
+fn rehide_after_suspension(hidden_by_holder: &[isize]) {
     if !HIDING.load(Ordering::SeqCst) {
         return;
     }
-    for tray in trays() {
-        if unsafe { IsWindowVisible(tray) }.as_bool() && HIDING.load(Ordering::SeqCst) {
-            let _ = unsafe { ShowWindowAsync(tray, SW_HIDE) };
-            tracing::info!("taskbar: tray 0x{:X} still visible after a guard suspension; hidden", tray.0 as isize);
+    let visible: Vec<(isize, bool)> = trays().iter().map(|&t| (t.0 as isize, unsafe { IsWindowVisible(t) }.as_bool())).collect();
+    for tray in trays_to_rehide(&visible, hidden_by_holder) {
+        if HIDING.load(Ordering::SeqCst) {
+            let _ = unsafe { ShowWindowAsync(HWND(tray as _), SW_HIDE) };
+            tracing::info!("taskbar: tray 0x{tray:X} still visible after a guard suspension; hidden");
         }
     }
+}
+
+/// The trays to hide when a suspension ends: the visible ones (`(tray, visible)`), except those
+/// whose hide the holder already posted.
+fn trays_to_rehide(visible: &[(isize, bool)], hidden_by_holder: &[isize]) -> Vec<isize> {
+    visible.iter().filter(|(t, v)| *v && !hidden_by_holder.contains(t)).map(|(t, _)| *t).collect()
 }
 
 /// The op lock (hide / re-hide / restore / quit), for work on Explorer's trays that must not
@@ -837,6 +854,14 @@ mod tests {
         assert!(guard_suspended(), "the outer suspension still holds");
         drop(outer);
         assert!(!guard_suspended());
+    }
+    #[test]
+    fn the_resume_skips_trays_the_holder_already_hides() {
+        // The main tray (1): the press posted its hide, which hasn't landed yet. The secondary (2):
+        // Explorer showed it meanwhile. 3 is hidden.
+        assert_eq!(trays_to_rehide(&[(1, true), (2, true), (3, false)], &[1]), vec![2]);
+        assert_eq!(trays_to_rehide(&[(1, true)], &[]), vec![1]);
+        assert!(trays_to_rehide(&[(1, false)], &[]).is_empty());
     }
     #[test]
     fn rehide_only_in_the_state_found() {
