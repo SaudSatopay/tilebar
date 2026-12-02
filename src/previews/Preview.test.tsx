@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { PreviewWindows } from '../lib/bindings/PreviewWindows';
 import { apps } from '../test/fixtures';
 import { Tile } from '../widgets/apps/Tile';
+import { LiveTileScope } from '../widgets/live';
 import type { AppsState } from '../widgets/apps/types';
 import { PreviewRoot } from './PreviewRoot';
 
@@ -34,7 +35,11 @@ const button = (name: string) => screen.getByRole('button', { name });
 /** Lets the listeners the Tile registers on mount settle. */
 async function mountTile(data: AppsState = apps) {
   vi.useFakeTimers();
-  const r = render(<Tile data={data} />);
+  const r = render(
+    <LiveTileScope>
+      <Tile data={data} />
+    </LiveTileScope>,
+  );
   await act(() => vi.advanceTimersByTimeAsync(0));
   return r;
 }

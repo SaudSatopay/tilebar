@@ -21,10 +21,12 @@ function rectOf(el: Element): AnchorRect {
  * layout, on scroll, and when the dock window resizes (a tile changing width, an edge or size
  * change), only when something moved. The first report goes from the layout effect, without
  * waiting for an animation frame; scrolling is coalesced to one report per frame. Icons scrolled
- * out of view are reported where they are; Rust maps them onto the area's nearest edge.
+ * out of view are reported where they are; Rust maps them onto the area's nearest edge. Does
+ * nothing unless `live` (the dock's real tile, not a static preview or mock mode).
  */
-export function useIconRects(scroller: RefObject<HTMLElement | null>, layoutKey: string) {
+export function useIconRects(scroller: RefObject<HTMLElement | null>, layoutKey: string, live: boolean) {
   useLayoutEffect(() => {
+    if (!live) return;
     const el = scroller.current;
     if (!el) return;
     let frame = 0;
@@ -52,5 +54,5 @@ export function useIconRects(scroller: RefObject<HTMLElement | null>, layoutKey:
       window.removeEventListener('resize', schedule);
       ro?.disconnect();
     };
-  }, [scroller, layoutKey]);
+  }, [scroller, layoutKey, live]);
 }

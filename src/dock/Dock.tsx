@@ -14,6 +14,7 @@ import { moveWidget, removeWidget } from '../lib/layout';
 import { withMenu } from '../lib/menuLock';
 import { useWidgetState } from '../lib/useWidgetState';
 import { StartButton } from '../widgets/apps/Tile';
+import { LiveTileScope } from '../widgets/live';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import type { WidgetDef } from '../widgets/types';
 import styles from './Dock.module.css';
@@ -322,7 +323,9 @@ function TileSlot({
       ) : def.event ? (
         <LiveTile def={def} />
       ) : (
-        <def.Tile data={undefined} />
+        <LiveTileScope>
+          <def.Tile data={undefined} />
+        </LiveTileScope>
       )}
     </div>
   );
@@ -341,5 +344,9 @@ function onContextMenu(e: MouseEvent) {
 
 function LiveTile({ def }: { def: WidgetDef }) {
   const data = useWidgetState<unknown>(def.event);
-  return <def.Tile data={data} />;
+  return (
+    <LiveTileScope>
+      <def.Tile data={data} />
+    </LiveTileScope>
+  );
 }

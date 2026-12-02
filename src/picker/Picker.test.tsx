@@ -47,6 +47,19 @@ test('renders one section per group and a card per widget, with a static tile', 
   expect(calls.map(([n]) => n).filter((n) => n !== 'snapshot' && n !== 'get_layout' && !n.startsWith('plugin:'))).toEqual([]);
 });
 
+test('picker_preview_never_reports_icon_rects', async () => {
+  const { container } = render(<PickerRoot />);
+  await waitFor(() => expect(container.querySelectorAll('li').length).toBeGreaterThan(0));
+  // The apps card draws real app buttons (from fixtures), but must not touch the dock's rects or previews.
+  const appsCard = document.querySelector('li[data-widget-card="apps"]') as HTMLElement;
+  expect(appsCard.querySelectorAll('[data-app-key]').length).toBeGreaterThan(0);
+  await new Promise((r) => setTimeout(r, 50));
+  const names = calls.map(([n]) => n);
+  expect(names).not.toContain('set_app_icon_rects');
+  expect(names).not.toContain('show_previews');
+  expect(names).not.toContain('hide_previews');
+});
+
 test('search narrows the cards', async () => {
   const { container } = render(<PickerRoot />);
   fireEvent.change(await screen.findByRole('searchbox', { name: 'Search widgets' }), { target: { value: 'clock' } });

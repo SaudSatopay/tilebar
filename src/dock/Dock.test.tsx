@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { battery, nowPlaying, screenTime } from '../test/fixtures';
+import { apps, battery, nowPlaying, screenTime } from '../test/fixtures';
 import { DEFAULT_LAYOUT, registry } from '../widgets/registry';
 import { Dock } from './Dock';
 
@@ -189,6 +189,27 @@ test('each live tile fetches its own widget snapshot; frontend-only widgets fetc
       ['snapshot', { event: 'widget:battery' }],
     ]),
   );
+});
+
+test('the live dock still reports the app icon rects to Rust; mock mode does not', async () => {
+  mockIPC(
+    (cmd, args) => {
+      calls.push([cmd, args]);
+      if (cmd === 'snapshot' && (args as { event: string }).event === 'widget:apps') return apps;
+      return null;
+    },
+    { shouldMockEvents: true },
+  );
+  const { unmount } = render(<Dock layout={['apps']} />);
+  await waitFor(() => expect(calls.some(([c]) => c === 'set_app_icon_rects')).toBe(true));
+  const rects = (calls.find(([c]) => c === 'set_app_icon_rects')![1] as { rects: Array<[string, unknown]> }).rects;
+  expect(rects.map(([k]) => k)).toEqual(['', ...apps.items.map((i) => i.key)]);
+  unmount();
+
+  calls.length = 0;
+  render(<Dock layout={['apps']} mockData={{ apps }} />);
+  await waitFor(() => expect(calls.some(([c]) => c === 'set_dock_content_width')).toBe(true));
+  expect(calls.some(([c]) => c === 'set_app_icon_rects')).toBe(false);
 });
 
 test('a PC without a battery shows no battery tile once Rust reports present: false', async () => {
@@ -572,14 +593,14 @@ test('apps_slot_cannot_be_dragged_and_a_badge_press_starts_no_drag', async () =>
 });
 
 test('a hidden tile and an unrendered id keep their places when another tile moves', async () => {
-  // 'tray' has no widget in this build: it is not drawn, but it stays where it is in the layout.
-  const { container } = await renderEditing(['battery', 'tray', 'apps', 'clock-weather']);
+  // 'no-such-widget' is in no registry: it is not drawn, but it stays where it is in the layout.
+  const { container } = await renderEditing(['battery', 'no-such-widget', 'apps', 'clock-weather']);
   const dock = container.firstElementChild as HTMLElement;
   layOut(dock);
   press(slot(container, 'battery'), 'pointerdown', 50);
   press(dock, 'pointermove', 160);
   press(dock, 'pointerup', 160);
-  await waitFor(() => expect(setLayoutCalls()).toEqual([['tray', 'apps', 'battery', 'clock-weather']]));
+  await waitFor(() => expect(setLayoutCalls()).toEqual([['no-such-widget', 'apps', 'battery', 'clock-weather']]));
 });
 
 // --- Drag the dock to the other edge ---

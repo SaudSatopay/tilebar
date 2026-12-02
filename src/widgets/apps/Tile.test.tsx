@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { apps } from '../../test/fixtures';
+import { LiveTileScope } from '../live';
 import { menuEntries } from './menu';
 import { Tile } from './Tile';
 import type { AppItem } from './types';
@@ -172,7 +173,11 @@ test('apps_tile_reports_icon_rects_on_layout_and_scroll', async () => {
     return { left, top: 3, width: 33, height: 54 } as DOMRect;
   };
   try {
-    const { container } = render(<Tile data={apps} />);
+    const { container } = render(
+      <LiveTileScope>
+        <Tile data={apps} />
+      </LiveTileScope>,
+    );
     const reports = () => calls.filter(([c]) => c === 'set_app_icon_rects').map(([, a]) => a.rects as Array<[string, { x: number }]>);
     await waitFor(() => expect(reports()).toHaveLength(1));
     const first = reports()[0];

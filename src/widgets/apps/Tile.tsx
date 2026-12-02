@@ -1,5 +1,6 @@
 import { useRef, useState, type WheelEvent } from 'react';
 import { cmd } from '../../lib/ipc';
+import { useIsLive } from '../live';
 import type { PreviewHover } from '../../previews/hover';
 import { anchorOf, usePreviewHover } from '../../previews/usePreviewHover';
 import t from '../tile.module.css';
@@ -17,9 +18,12 @@ const NO_ITEMS: AppItem[] = [];
  */
 export function Tile({ data }: { data: AppsState | undefined }) {
   const items = data?.items ?? NO_ITEMS;
-  const hover = usePreviewHover(items);
+  // The picker's static preview and mock mode draw this tile too: they must not report rects to
+  // Rust (it would aim minimizing windows at the picker) or open previews.
+  const live = useIsLive();
+  const hover = usePreviewHover(items, live);
   const scroller = useRef<HTMLDivElement>(null);
-  useIconRects(scroller, items.map((i) => i.key).join('|'));
+  useIconRects(scroller, items.map((i) => i.key).join('|'), live);
   return (
     <div className={s.apps} data-state={data ? undefined : 'placeholder'}>
       <StartButton />

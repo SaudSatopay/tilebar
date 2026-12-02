@@ -26,22 +26,27 @@ function appButton(key: string): Element | undefined {
  * The dock's hover-preview controller ([`createPreviewHover`]), wired to Rust: it follows what
  * the preview shows (`preview:windows`) and whether the pointer is in it (`preview:hover`), and
  * closes the previews on any press on the dock (a click, a drag, a popover opening), in edit mode
- * and when the dock hides for a fullscreen app. When the open app's window count changes, its
+ * and when the dock hides for a fullscreen app. Inert unless `live` (the dock's real tile). When the open app's window count changes, its
  * previews are shown again, or closed once it has none.
  */
-export function usePreviewHover(items: readonly AppItem[]): PreviewHover {
+export function usePreviewHover(items: readonly AppItem[], live: boolean): PreviewHover {
   const ref = useRef<PreviewHover | null>(null);
+  const liveRef = useRef(live);
+  liveRef.current = live;
   ref.current ??= createPreviewHover({
     show: (key, anchor) => {
+      if (!liveRef.current) return;
       cmd.showPreviews(key, anchor).catch(warn('show_previews'));
     },
     hide: () => {
+      if (!liveRef.current) return;
       cmd.hidePreviews().catch(warn('hide_previews'));
     },
   });
   const hover = ref.current;
 
   useEffect(() => {
+    if (!live) return;
     let active = true;
     const stops: Array<() => void> = [];
     const on = <T,>(event: string, fn: (payload: T) => void) => {
@@ -63,10 +68,11 @@ export function usePreviewHover(items: readonly AppItem[]): PreviewHover {
       document.removeEventListener('pointerdown', press, true);
       hover.dispose();
     };
-  }, [hover]);
+  }, [hover, live]);
 
   const counts = useRef(new Map<string, number>());
   useEffect(() => {
+    if (!live) return;
     const before = counts.current;
     counts.current = new Map(items.map((i) => [i.key, i.window_count]));
     const open = hover.openKey();
@@ -78,7 +84,7 @@ export function usePreviewHover(items: readonly AppItem[]): PreviewHover {
       const el = appButton(open);
       if (el) hover.refresh(open, anchorOf(el));
     }
-  }, [items, hover]);
+  }, [items, hover, live]);
 
   return hover;
 }
