@@ -313,7 +313,20 @@ pub fn write_unless_superseded(path: &Path, sent_refresh_token: &str, t: &TokenS
                 return Err(WriteError::Superseded);
             }
         }
-        let patched = patch_credentials(&text, t).map_err(WriteError::Patch)?;
+        // A blanked file and a reply without a new refresh token: the sent one is still the only
+        // good one, never write an empty one.
+        let keep_sent = current_refresh_token(&text).is_none() && t.refresh_token.is_none();
+        let patched = if keep_sent {
+            let with_sent = TokenSet {
+                access_token: t.access_token.clone(),
+                refresh_token: Some(sent_refresh_token.to_string()),
+                expires_at_ms: t.expires_at_ms,
+            };
+            patch_credentials(&text, &with_sent)
+        } else {
+            patch_credentials(&text, t)
+        }
+        .map_err(WriteError::Patch)?;
         if let Err(e) = write_temp(&tmp, &patched) {
             apply_cleanup(path);
             return Err(e);
@@ -339,30 +352,43 @@ fn write_temp(tmp: &Path, text: &str) -> Result<(), WriteError> {
 /// What to do about the temp and backup files, given what exists.
 #[derive(Debug, PartialEq, Eq)]
 enum Cleanup {
-    /// The credentials file is there: the temp and backup are leftovers.
+    /// The credentials file is there (or nothing could restore it): the temp and backup are
+    /// leftovers holding tokens.
     DeleteLeftovers,
-    /// The credentials file is gone and the temp (complete, flushed) may be the only copy: move it in.
+    /// The credentials file is gone mid-swap and the temp is complete: move it in.
     RestoreTemp,
-    /// Gone, and only the backup (the old file) survives: move it back.
+    /// Gone mid-swap and the temp is unusable: move the old file (the backup) back.
     RestoreBackup,
-    Nothing,
 }
 
-/// The temp file is deleted only when the credentials file itself exists.
-fn cleanup_plan(original_exists: bool, backup_exists: bool, temp_exists: bool) -> Cleanup {
-    match (original_exists, backup_exists, temp_exists) {
+/// The credentials file is only ever restored from a *backup*: that is the one state the dock's own
+/// interrupted swap leaves. A missing file with no backup was deleted by someone else (a logout),
+/// so it stays deleted. A temp is installed only if it is complete (valid JSON with a
+/// `claudeAiOauth` object), never a half-written one; the temp is deleted only while the
+/// credentials file exists or a backup can stand in for it.
+fn cleanup_plan(original_exists: bool, backup_exists: bool, temp_valid: bool) -> Cleanup {
+    match (original_exists, backup_exists, temp_valid) {
         (true, ..) => Cleanup::DeleteLeftovers,
-        (false, _, true) => Cleanup::RestoreTemp,
+        (false, true, true) => Cleanup::RestoreTemp,
         (false, true, false) => Cleanup::RestoreBackup,
-        (false, false, false) => Cleanup::Nothing,
+        (false, false, _) => Cleanup::DeleteLeftovers,
     }
 }
 
+/// A temp file the swap can safely install: it parses and has a `claudeAiOauth` object.
+fn temp_is_valid(tmp: &Path) -> bool {
+    std::fs::read_to_string(tmp)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .is_some_and(|v| v["claudeAiOauth"].is_object())
+}
+
 /// Puts the folder right after a write or a crash: never leaves the credentials file missing
-/// while a copy exists, and never leaves a file holding tokens behind.
+/// while the dock's own backup exists, and never leaves a file holding tokens behind.
 fn apply_cleanup(path: &Path) {
     let (tmp, bak) = (temp_path(path), backup_path(path));
-    match cleanup_plan(path.exists(), bak.exists(), tmp.exists()) {
+    let temp_valid = tmp.exists() && temp_is_valid(&tmp);
+    match cleanup_plan(path.exists(), bak.exists(), temp_valid) {
         Cleanup::DeleteLeftovers => {
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(&bak);
@@ -370,12 +396,16 @@ fn apply_cleanup(path: &Path) {
         Cleanup::RestoreTemp => {
             if std::fs::rename(&tmp, path).is_ok() {
                 let _ = std::fs::remove_file(&bak);
+            } else {
+                let _ = std::fs::rename(&bak, path);
+                let _ = std::fs::remove_file(&tmp);
             }
         }
         Cleanup::RestoreBackup => {
-            let _ = std::fs::rename(&bak, path);
+            if std::fs::rename(&bak, path).is_ok() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
-        Cleanup::Nothing => {}
     }
 }
 
@@ -556,6 +586,16 @@ mod tests {
     }
 
     #[test]
+    fn blanked_file_and_no_new_refresh_token_keeps_the_sent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = file_in(&dir, r#"{"claudeAiOauth":{"accessToken":"","refreshToken":"","expiresAt":0}}"#);
+        write_unless_superseded(&p, "sent-r", &set(None)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(v["claudeAiOauth"]["accessToken"], "new-a");
+        assert_eq!(v["claudeAiOauth"]["refreshToken"], "sent-r", "never an empty refresh token");
+    }
+
+    #[test]
     fn unrelated_change_meanwhile_is_kept_and_ours_written() {
         let dir = tempfile::tempdir().unwrap();
         // The file as the renewal read it had old-r; mcpOAuth changed during the request.
@@ -609,18 +649,16 @@ mod tests {
 
     #[test]
     fn replace_failure_never_deletes_only_copy() {
-        for backup in [false, true] {
-            for temp in [false, true] {
-                let plan = cleanup_plan(false, backup, temp);
-                assert_ne!(plan, Cleanup::DeleteLeftovers, "backup={backup} temp={temp}");
-            }
-        }
-        assert_eq!(cleanup_plan(false, false, true), Cleanup::RestoreTemp);
+        // Mid-swap (the dock's backup exists) the temp is never simply deleted: either it is
+        // installed (complete) or the backup is restored.
         assert_eq!(cleanup_plan(false, true, true), Cleanup::RestoreTemp);
         assert_eq!(cleanup_plan(false, true, false), Cleanup::RestoreBackup);
-        assert_eq!(cleanup_plan(false, false, false), Cleanup::Nothing);
+        // The credentials file exists: leftovers go.
         assert_eq!(cleanup_plan(true, true, true), Cleanup::DeleteLeftovers);
         assert_eq!(cleanup_plan(true, false, false), Cleanup::DeleteLeftovers);
+        // Gone with no backup: deleted by someone else, it stays deleted (and no temp is installed).
+        assert_eq!(cleanup_plan(false, false, true), Cleanup::DeleteLeftovers);
+        assert_eq!(cleanup_plan(false, false, false), Cleanup::DeleteLeftovers);
     }
 
     #[test]
@@ -632,14 +670,43 @@ mod tests {
         }
     }
 
+    const VALID_TEMP: &str = r#"{"claudeAiOauth":{"accessToken":"t","refreshToken":"r","expiresAt":1}}"#;
+
     #[test]
-    fn recover_leftovers_restores_a_missing_file_from_the_temp() {
+    fn recover_leftovers_finishes_an_interrupted_swap_with_a_complete_temp() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join(".credentials.json");
-        std::fs::write(temp_path(&p), "only copy").unwrap();
+        std::fs::write(temp_path(&p), VALID_TEMP).unwrap();
+        std::fs::write(backup_path(&p), "old file").unwrap();
         recover_leftovers(&p);
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "only copy");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), VALID_TEMP);
         assert_eq!(names(&dir).len(), 1);
+    }
+
+    #[test]
+    fn recover_leftovers_never_installs_a_half_written_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        for half in ["{\"claudeAiOauth\":{\"accessTok", "{}", r#"{"claudeAiOauth":5}"#, ""] {
+            std::fs::write(temp_path(&p), half).unwrap();
+            std::fs::write(backup_path(&p), "old file").unwrap();
+            recover_leftovers(&p);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), "old file", "{half:?}");
+            assert_eq!(names(&dir).len(), 1);
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+
+    #[test]
+    fn recover_leftovers_leaves_a_deleted_file_deleted() {
+        // No backup: someone else removed the file (a logout), a lone temp is not a reason to
+        // bring it back.
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(temp_path(&p), VALID_TEMP).unwrap();
+        recover_leftovers(&p);
+        assert!(!p.exists());
+        assert!(names(&dir).is_empty());
     }
 
     #[test]
