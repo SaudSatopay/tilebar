@@ -12,7 +12,7 @@ pub mod writeback;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,7 @@ use credentials::{CredStatus, RENEW_GRACE_MS, read_credentials, renewable_in, re
 use oauth::{HttpTokenClient, RefreshError, RenewBackoff, TokenHttp, refresh_scoped};
 use tokens::{TokenScanner, display_model};
 use usage::{FetchResult, HttpFetcher, Limit, UsageFetcher, parse_usage, top_level_keys};
-use writeback::{TokenSet, WriteError, patch_credentials, recover_leftovers, write_unless_superseded};
+use writeback::{TokenSet, WriteError, kept_tokens, patch_credentials, recover_leftovers, write_unless_superseded};
 
 const EVENT: &str = "widget:claude-usage";
 /// Time between polls while the user is active.
@@ -206,10 +206,33 @@ struct Unauthorized {
     acted: bool,
 }
 
+/// What the renewal lock guards beyond the renewal itself: new tokens a poll thread got but
+/// hasn't written yet, kept here between its locked sections so they outlive the thread.
+#[derive(Default)]
+struct RenewalSlot {
+    pending: Option<Pending>,
+}
+
+/// The renewal lock (see [`renewal_guard`]).
+type RenewalGuard = Arc<Mutex<RenewalSlot>>;
+
+/// The process-wide renewal lock (final review m-1). Every renewal step (crash recovery, reading
+/// the file, the refresh request, the write) runs while holding it, across service stop and
+/// start: a poll thread started while a stopped one is still finishing its renewal (the widget
+/// removed and added back in the picker) waits for it and then reads what it wrote, so the same
+/// refresh token is never sent twice, and the recovery can't touch another thread's temp file
+/// mid-write. Tokens still unwritten when a poll thread ends stay here for the next one.
+fn renewal_guard() -> RenewalGuard {
+    static GUARD: LazyLock<RenewalGuard> = LazyLock::new(RenewalGuard::default);
+    GUARD.clone()
+}
+
 /// Renewal state that outlives one poll: backoff, the last failure, undelivered tokens, and the
 /// credentials file's mtime (the "file changed" signal).
 #[derive(Default)]
 struct Renewer {
+    /// The renewal lock: [`renewal_guard`] for the poll thread, a private one by default (tests).
+    guard: RenewalGuard,
     backoff: RenewBackoff,
     retry_at: Option<Instant>,
     last_failure: Option<RefreshError>,
@@ -223,6 +246,47 @@ struct Renewer {
 }
 
 impl Renewer {
+    /// The poll thread's renewer: it shares the process-wide renewal lock.
+    fn process_wide() -> Renewer {
+        Renewer { guard: renewal_guard(), ..Renewer::default() }
+    }
+
+    /// Runs `f` as the only renewal work in the process: holds the renewal lock throughout, takes
+    /// over tokens another poll thread left unwritten, and leaves whatever is still unwritten in
+    /// the lock's slot for whoever runs next (this thread's next tick, or a restarted service's).
+    fn exclusive<R>(&mut self, f: impl FnOnce(&mut Renewer) -> R) -> R {
+        let guard = self.guard.clone();
+        let mut slot = guard.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.pending.is_none() {
+            self.pending = slot.pending.take();
+        }
+        let r = f(self);
+        slot.pending = self.pending.take();
+        r
+    }
+
+    /// Crash recovery, at start and then on each tick while something is left over, under the
+    /// renewal lock: finishes an interrupted swap (`recover_leftovers`). Tokens a crash or a failed
+    /// last write left in the temp file beside an older sign-in whose token has expired become
+    /// pending tokens and are written like any others, instead of being lost, and the file's
+    /// refresh token, which the server has already retired, is never sent (final review m-7). A
+    /// live sign-in in the file is left alone until it expires. Returns whether nothing is left
+    /// over.
+    fn recover(&mut self, path: &Path, now_ms: i64, now: Instant) -> bool {
+        let tidy = recover_leftovers(path);
+        if tidy || self.pending.is_some() {
+            return tidy;
+        }
+        if let Some(k) = kept_tokens(path)
+            && k.file_expires_at_ms <= now_ms
+        {
+            tracing::info!("claude sign-in recovery: saving renewed tokens an interrupted write left behind");
+            self.pending =
+                Some(Pending { tokens: k.tokens, sent_refresh: k.file_refresh, failures: 0, next_try: now, last_logged: None });
+        }
+        false
+    }
+
     /// Records the file's mtime; true when it changed since the last look (so a stuck state can
     /// re-check). A change clears the backoff and any failure: there may be a new sign-in.
     /// Undelivered tokens are kept: they are checked against the file when written.
@@ -256,14 +320,18 @@ impl Renewer {
     }
 
     /// At service stop: one last try to write tokens still waiting, and say (without any token
-    /// text) how it went. `None`: nothing was waiting.
+    /// text) how it went. `None`: nothing was waiting. Tokens it can't write stay pending: under
+    /// [`Renewer::exclusive`] they go to the next poll thread of this process (the widget added
+    /// back), and a temp file a failed swap left keeps them for the next start.
     fn final_flush(&mut self, path: &Path, now: Instant) -> Option<bool> {
         self.pending.as_ref()?;
         let ok = matches!(self.flush_pending(path, now), RenewResult::Renewed | RenewResult::Changed);
         if ok {
             tracing::info!("claude sign-in renewal: the waiting tokens were written at stop");
         } else {
-            tracing::warn!("claude sign-in renewal: a renewed sign-in could not be saved; Claude Code may need /login");
+            tracing::warn!(
+                "claude sign-in renewal: a renewed sign-in could not be saved at stop; it is kept for the widget's next start in this session"
+            );
         }
         Some(ok)
     }
@@ -519,6 +587,8 @@ impl Service for ClaudeService {
         Ok(())
     }
 
+    /// Returns at once. A renewal in flight finishes on the old poll thread under the renewal lock
+    /// ([`renewal_guard`]), which a service started again meanwhile waits for.
     fn stop(&self) {
         if let Some(tx) = self.tx.lock().unwrap_or_else(PoisonError::into_inner).take() {
             let _ = tx.send(Msg::Stop);
@@ -549,65 +619,74 @@ fn poll_loop(
     http: &dyn TokenHttp,
 ) {
     let creds_path = credentials::credentials_path();
-    if let Some(p) = creds_path.as_deref() {
-        // A crash mid-write may have left a temp file holding the only good copy (or tokens).
-        recover_leftovers(p);
-    }
-    let mut renewer = Renewer::default();
+    // Every tick runs under the process-wide renewal lock (final review m-1): a poll thread of a
+    // service that was just stopped may still be finishing its renewal, so this one waits for it
+    // and then sees what it wrote (and takes over tokens it couldn't write).
+    let mut renewer = Renewer::process_wide();
+    let now_ms = || chrono::Utc::now().timestamp_millis();
+    // A crash mid-write may have left a temp file holding the only good copy (or tokens). Whatever
+    // can't be put right now is retried on each tick.
+    let mut tidy =
+        creds_path.as_deref().is_none_or(|p| renewer.exclusive(|r| r.recover(p, now_ms(), Instant::now())));
     let mut last_poll: Option<Instant> = None;
     // The last poll that came back `Ok`, for the refresh debounce.
     let mut last_ok: Option<Instant> = None;
     let mut forced = false;
     loop {
-        // The file-changed signal, on every tick: a sign-in that was stuck re-checks at once
-        // (a metadata call, no read). Not while the poll just below is about to look anyway.
-        let changed = creds_path.as_deref().is_some_and(|p| renewer.observe(file_mtime(p), Instant::now()));
-        let stuck = !matches!(
-            shared.state.lock().unwrap_or_else(PoisonError::into_inner).status,
-            ClaudeStatus::Ok | ClaudeStatus::Error
-        );
-        let active = !ctx.paused.load(Ordering::Relaxed) && idle_ms() <= IDLE_LIMIT_MS;
-        let now = Instant::now();
-        // Tokens the server already issued are written first, active or not.
-        if renewer.pending_due(now)
-            && let Some(p) = creds_path.as_deref()
-            && matches!(renewer.flush_pending(p, now), RenewResult::Renewed | RenewResult::Changed)
-        {
-            forced = true;
-        }
-        // A failed renewal retries on its own 1 / 5 / 30 minute clock, checked on this tick.
-        forced |= (changed && stuck) || (renewer.retry_due(now) && active);
-        let due = last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL);
-        if forced || (due && active) {
-            let started = Instant::now();
-            last_poll = Some(started);
-            let prev = shared.state.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let now_ms = chrono::Utc::now().timestamp_millis();
-            let next = poll_cycle(
-                creds_path.as_deref(),
-                now_ms,
-                started,
-                fetcher,
-                http,
-                auto_renew_enabled(&ctx.app),
-                &mut renewer,
-                &prev,
+        let wait = renewer.exclusive(|renewer| {
+            if !tidy && let Some(p) = creds_path.as_deref() {
+                tidy = renewer.recover(p, now_ms(), Instant::now());
+            }
+            // The file-changed signal, on every tick: a sign-in that was stuck re-checks at once
+            // (a metadata call, no read). Not while the poll just below is about to look anyway.
+            let changed = creds_path.as_deref().is_some_and(|p| renewer.observe(file_mtime(p), Instant::now()));
+            let stuck = !matches!(
+                shared.state.lock().unwrap_or_else(PoisonError::into_inner).status,
+                ClaudeStatus::Ok | ClaudeStatus::Error
             );
-            if next.status == ClaudeStatus::Ok {
-                last_ok = Some(started);
+            let active = !ctx.paused.load(Ordering::Relaxed) && idle_ms() <= IDLE_LIMIT_MS;
+            let now = Instant::now();
+            // Tokens the server already issued are written first, active or not.
+            if renewer.pending_due(now)
+                && let Some(p) = creds_path.as_deref()
+                && matches!(renewer.flush_pending(p, now), RenewResult::Renewed | RenewResult::Changed)
+            {
+                forced = true;
             }
-            shared.update(|s| {
-                // The scan thread may have published a newer top model while the request ran.
-                let top = s.top_model.take();
-                *s = next.clone();
-                s.top_model = if s.status == ClaudeStatus::SignedOut { None } else { top };
-            });
-            if let Some(w) = &next.weekly {
-                let _ = scan_tx.send(window_start(w));
+            // A failed renewal retries on its own 1 / 5 / 30 minute clock, checked on this tick.
+            forced |= (changed && stuck) || (renewer.retry_due(now) && active);
+            let due = last_poll.is_none_or(|t| t.elapsed() >= POLL_INTERVAL);
+            if forced || (due && active) {
+                let started = Instant::now();
+                last_poll = Some(started);
+                let prev = shared.state.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                let next = poll_cycle(
+                    creds_path.as_deref(),
+                    now_ms(),
+                    started,
+                    fetcher,
+                    http,
+                    auto_renew_enabled(&ctx.app),
+                    renewer,
+                    &prev,
+                );
+                if next.status == ClaudeStatus::Ok {
+                    last_ok = Some(started);
+                }
+                shared.update(|s| {
+                    // The scan thread may have published a newer top model while the request ran.
+                    let top = s.top_model.take();
+                    *s = next.clone();
+                    s.top_model = if s.status == ClaudeStatus::SignedOut { None } else { top };
+                });
+                if let Some(w) = &next.weekly {
+                    let _ = scan_tx.send(window_start(w));
+                }
             }
-        }
-        forced = false;
-        match rx.recv_timeout(renewer.wait_hint()) {
+            forced = false;
+            renewer.wait_hint()
+        });
+        match rx.recv_timeout(wait) {
             Ok(Msg::Refresh(reason)) => {
                 forced = refresh_due(reason, last_ok.map(|t| t.elapsed()), last_poll.map(|t| t.elapsed()));
                 if !forced {
@@ -616,7 +695,7 @@ fn poll_loop(
             }
             Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => {
                 if let Some(p) = creds_path.as_deref() {
-                    renewer.final_flush(p, Instant::now());
+                    renewer.exclusive(|r| r.final_flush(p, Instant::now()));
                 }
                 return;
             }
@@ -1272,6 +1351,133 @@ mod tests {
         let r = cycle(&p, &TokenFetcher::new("x"), &http, true, &mut Renewer::default());
         assert_eq!(r.status, ClaudeStatus::Expired);
         assert_eq!(http.calls(), 0);
+    }
+
+    /// A token endpoint whose first request blocks until `go`, after saying it is in flight.
+    struct GatedHttp {
+        calls: AtomicUsize,
+        in_flight: Mutex<Option<mpsc::Sender<()>>>,
+        go: Mutex<mpsc::Receiver<()>>,
+    }
+    impl TokenHttp for GatedHttp {
+        fn post_json(&self, _url: &str, _body: &str) -> HttpReply {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = self.in_flight.lock().unwrap().take() {
+                tx.send(()).unwrap();
+                self.go.lock().unwrap().recv().unwrap();
+            }
+            renewed()
+        }
+    }
+
+    // Final review m-1 (Task F M4): the widget removed and added back while a renewal is in
+    // flight. The new poll thread must not renew again with the refresh token the old one spent.
+    #[test]
+    fn restart_mid_renewal_never_renews_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
+        // One lock for the process, as `renewal_guard()` gives every poll thread.
+        let guard = RenewalGuard::default();
+        let (in_flight_tx, in_flight) = mpsc::channel();
+        let (go, go_rx) = mpsc::channel();
+        let http = Arc::new(GatedHttp { calls: AtomicUsize::new(0), in_flight: Mutex::new(Some(in_flight_tx)), go: Mutex::new(go_rx) });
+        // The old poll thread: its cycle sends the refresh request, then the service is stopped.
+        let old = {
+            let (p, http, guard) = (p.clone(), http.clone(), guard.clone());
+            std::thread::spawn(move || {
+                let mut r = Renewer { guard, ..Renewer::default() };
+                let fetcher = TokenFetcher::new("NEW-A");
+                let status = r.exclusive(|r| cycle(&p, &fetcher, &*http, true, r).status);
+                r.exclusive(|r| r.final_flush(&p, Instant::now()));
+                status
+            })
+        };
+        in_flight.recv().unwrap();
+        // The service starts again at once: a new poll thread with a fresh renewer runs its start
+        // (crash recovery) and first cycle while the old request is still in flight.
+        let new = {
+            let (p, http, guard) = (p.clone(), http.clone(), guard.clone());
+            std::thread::spawn(move || {
+                let mut r = Renewer { guard, ..Renewer::default() };
+                r.exclusive(|r| r.recover(&p, NOW_MS, Instant::now()));
+                let fetcher = TokenFetcher::new("NEW-A");
+                let status = r.exclusive(|r| cycle(&p, &fetcher, &*http, true, r).status);
+                (status, fetcher.seen.into_inner().unwrap())
+            })
+        };
+        // Give the new thread every chance to run ahead (it must wait instead), then let the
+        // old request finish.
+        std::thread::sleep(Duration::from_millis(200));
+        go.send(()).unwrap();
+        let old_status = old.join().unwrap();
+        let (status, seen) = new.join().unwrap();
+        assert_eq!(http.calls.load(Ordering::SeqCst), 1, "OLD-R is sent once");
+        assert_eq!((old_status, status), (ClaudeStatus::Ok, ClaudeStatus::Ok));
+        assert_eq!(seen, vec!["NEW-A"], "the new thread read what the old one wrote");
+        assert_eq!(read_json(&p)["claudeAiOauth"]["refreshToken"], "NEW-R");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temp or backup left");
+    }
+
+    #[test]
+    fn tokens_a_stopped_poll_thread_could_not_write_go_to_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
+        let squat = dir.path().join(".credentials.json.tilebar-tmp");
+        std::fs::create_dir(&squat).unwrap();
+        let guard = RenewalGuard::default();
+        let http = FakeHttp::new(renewed);
+        // The old thread renews, can't write, and stops; its final write fails too.
+        let mut old = Renewer { guard: guard.clone(), ..Renewer::default() };
+        old.exclusive(|r| cycle(&p, &TokenFetcher::new("x"), &http, true, r));
+        assert_eq!(old.exclusive(|r| r.final_flush(&p, Instant::now())), Some(false));
+        drop(old);
+        // The widget comes back: the new thread writes the kept tokens, and renews nothing.
+        std::fs::remove_dir(&squat).unwrap();
+        let mut new = Renewer { guard, ..Renewer::default() };
+        let r = new.exclusive(|r| cycle(&p, &TokenFetcher::new("NEW-A"), &http, true, r));
+        assert_eq!(r.status, ClaudeStatus::Ok);
+        assert_eq!(http.calls(), 1, "one refresh in all");
+        assert_eq!(read_json(&p)["claudeAiOauth"]["refreshToken"], "NEW-R");
+    }
+
+    // Final review m-7: tokens a crash left in the temp (beside the retired sign-in) are written
+    // at the next start, instead of deleted, and the retired refresh token is never sent.
+    #[test]
+    fn recovery_writes_tokens_a_crash_left_in_the_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), EXPIRED)).unwrap();
+        // Killed between writing the temp and the swap: the temp is the patched file.
+        let ours = creds("NEW-A", Some("NEW-R"), NOW_MS + 3_600_000);
+        std::fs::write(dir.path().join(".credentials.json.tilebar-tmp"), &ours).unwrap();
+        let http = FakeHttp::new(unreachable_http);
+        let mut st = Renewer::default();
+        assert!(!st.recover(&p, NOW_MS, Instant::now()), "kept: retried until written");
+        assert!(st.pending.is_some());
+        let r = cycle(&p, &TokenFetcher::new("NEW-A"), &http, true, &mut st);
+        assert_eq!(r.status, ClaudeStatus::Ok);
+        assert_eq!(http.calls(), 0, "OLD-R, which the server retired, is never sent");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), ours);
+        assert!(st.recover(&p, NOW_MS, Instant::now()), "tidy now");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn recovery_leaves_a_temp_alone_while_the_file_still_holds_a_live_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".credentials.json");
+        // A 401-forced renewal crashed: the file's token hasn't expired by the clock yet.
+        std::fs::write(&p, creds("OLD-A", Some("OLD-R"), NOW_MS + 10 * MIN)).unwrap();
+        std::fs::write(dir.path().join(".credentials.json.tilebar-tmp"), creds("NEW-A", Some("NEW-R"), NOW_MS + 60 * MIN)).unwrap();
+        let mut st = Renewer::default();
+        assert!(!st.recover(&p, NOW_MS, Instant::now()));
+        assert!(st.pending.is_none(), "not written over a live sign-in");
+        assert!(dir.path().join(".credentials.json.tilebar-tmp").exists(), "nor deleted");
+        // Once the file's token expires (a later tick), the kept tokens are written.
+        assert!(!st.recover(&p, NOW_MS + 10 * MIN, Instant::now()));
+        assert!(st.pending.is_some());
     }
 
     #[test]
