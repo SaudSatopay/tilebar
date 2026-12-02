@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
@@ -165,14 +165,27 @@ test('the preview reports its thumbnail slots and the pointer going in and out',
   const { listen } = await import('@tauri-apps/api/event');
   await listen<{ over: boolean }>('preview:hover', (e) => heard.push(e.payload.over));
   await renderPreview();
-  await act(() => new Promise((r) => setTimeout(r, 50)));
+  await waitFor(() => expect(named('set_preview_slots').length).toBeGreaterThan(0));
   const slots = named('set_preview_slots');
-  expect(slots.length).toBeGreaterThan(0);
   const last = slots[slots.length - 1][1].slots as Array<[number, unknown]>;
   expect(last.map(([hwnd]) => hwnd)).toEqual([0x1234, 0x5678]);
   const root = document.querySelector('[data-preview-root]')!;
   fireEvent.pointerEnter(root);
   fireEvent.pointerLeave(root);
-  await act(() => new Promise((r) => setTimeout(r, 0)));
-  expect(heard).toEqual([true, false]);
+  await waitFor(() => expect(heard).toEqual([true, false]));
+});
+
+test('slots_reported_without_raf', async () => {
+  // The preview window is hidden until its first slot report, and a hidden window may never
+  // run animation frames: the report must not wait for one.
+  vi.stubGlobal('requestAnimationFrame', () => 0);
+  vi.stubGlobal('cancelAnimationFrame', () => {});
+  try {
+    await renderPreview();
+    const slots = named('set_preview_slots');
+    expect(slots).toHaveLength(1);
+    expect((slots[0][1].slots as Array<[number, unknown]>).map(([hwnd]) => hwnd)).toEqual([0x1234, 0x5678]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

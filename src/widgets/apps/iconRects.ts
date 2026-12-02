@@ -19,8 +19,9 @@ function rectOf(el: Element): AnchorRect {
  * Reports where each app icon is (v2 spec §5.7) so Rust can fly a minimized window into it:
  * `['', apps area]` then `[key, icon rect]` for every app button, in dock-window CSS px. Sent on
  * layout, on scroll, and when the dock window resizes (a tile changing width, an edge or size
- * change), at most once per animation frame and only when something moved. Icons scrolled out of
- * view are reported where they are; Rust maps them onto the area's nearest edge.
+ * change), only when something moved. The first report goes from the layout effect, without
+ * waiting for an animation frame; scrolling is coalesced to one report per frame. Icons scrolled
+ * out of view are reported where they are; Rust maps them onto the area's nearest edge.
  */
 export function useIconRects(scroller: RefObject<HTMLElement | null>, layoutKey: string) {
   useLayoutEffect(() => {
@@ -40,10 +41,10 @@ export function useIconRects(scroller: RefObject<HTMLElement | null>, layoutKey:
     const schedule = () => {
       if (!frame) frame = nextFrame(report);
     };
-    schedule();
+    report();
     el.addEventListener('scroll', schedule, { passive: true });
     window.addEventListener('resize', schedule);
-    const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule);
+    const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(report);
     ro?.observe(el);
     return () => {
       if (frame) cancelFrame(frame);

@@ -4,22 +4,29 @@
 //! While the dock hides the taskbar ("Hide completely"), Explorer's trays are `SW_HIDE`d and UI
 //! Automation sees nothing under them. So a click, on the shell message thread (which hosts the
 //! taskbar guard):
-//! 1. suspends the guard ([`taskbar::suspend_guard`]),
-//! 2. moves `Shell_TrayWnd` below its monitor unless it already sits there,
-//! 3. `SW_SHOWNA`s it, finds the chevron (the first `SystemTray.NormalButton`, preferring one named
-//!    "… Hidden Icons") with UI Automation and invokes it,
-//! 4. `SW_HIDE`s it at once and puts it back where it was, then resumes the guard.
+//! 1. readies UI Automation (created once, kept) before anything is shown,
+//! 2. takes the taskbar op lock, so a quit or restore waits for the press instead of landing in
+//!    the middle of it, and notes the hidden state it found,
+//! 3. moves `Shell_TrayWnd` below the virtual screen, suspends the guard
+//!    ([`taskbar::suspend_guard`]) and shows the tray (`SW_SHOWNA`),
+//! 4. finds the chevron (the first `SystemTray.NormalButton`, preferring one named "… Hidden
+//!    Icons") and invokes it, all within [`PRESS_CAP`] of the show,
+//! 5. hides the tray again only if the taskbar is still in the hidden state it found (no restore
+//!    ran meanwhile), puts it back where it was, then resumes the guard.
 //!
-//! Steps 2–4 are scope-guarded: an error or a panic still hides the tray and resumes the guard
-//! ([`press_chevron`]). Windows' panel (`TopLevelWindowForOverflowXamlIsland`, Explorer's) opens
-//! ~30 ms later; a WinEvent hook on Explorer's window shows and hides moves it next to the tile
-//! when it shows. A click while it is open presses the chevron again, which closes it. In
-//! Auto-hide mode the tray is visible and is pressed as it is. If the chevron can't be found
-//! (the hidden-icon menu is turned off, or Windows changed), Taskbar settings open instead.
+//! Step 5 is scope-guarded, so an error or a panic runs it too ([`press_chevron`]). Every call on
+//! Explorer's windows is asynchronous (`ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`): a hung Explorer
+//! can't freeze the shell message thread with the guard suspended. Windows' panel
+//! (`TopLevelWindowForOverflowXamlIsland`, Explorer's) opens ~30 ms later; a WinEvent hook on
+//! Explorer's window shows and hides moves it next to the tile when it shows. A click while it is
+//! open presses the chevron again, which closes it. In Auto-hide mode the tray is visible and is
+//! pressed as it is. If the chevron can't be found in time (the hidden-icon menu is turned off,
+//! Windows changed, Explorer is slow), Taskbar settings open instead; a missing chevron is
+//! remembered for [`NO_CHEVRON_MEMORY`], so repeated clicks don't flash the tray each time.
 //!
-//! Nothing here is cached: Explorer's HWNDs and pid change on every restart.
+//! Explorer's HWNDs and pid are never cached: they change on every restart.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -27,20 +34,22 @@ use anyhow::Context;
 use tauri::{AppHandle, Manager};
 use windows::core::{w, Interface, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationInvokePattern, SetWinEventHook, TreeScope_Descendants,
-    UnhookWinEvent, HWINEVENTHOOK, UIA_ClassNamePropertyId, UIA_InvokePatternId,
+    CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationCondition, IUIAutomationInvokePattern, SetWinEventHook,
+    TreeScope_Descendants, UnhookWinEvent, HWINEVENTHOOK, UIA_ClassNamePropertyId, UIA_InvokePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowW, GetClassNameW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer,
-    SetTimer, SetWindowPos, ShowWindow, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, OBJID_WINDOW, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WINEVENT_OUTOFCONTEXT,
+    EnumWindows, FindWindowW, GetClassNameW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow,
+    IsWindowVisible, KillTimer, SetTimer, SetWindowPos, ShowWindowAsync, EVENT_OBJECT_HIDE, EVENT_OBJECT_SHOW, OBJID_WINDOW,
+    SM_CYVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
+    WINEVENT_OUTOFCONTEXT,
 };
 
 use super::geometry::{Edge, Rect};
+use super::taskbar::HiddenState;
 use super::{ms_settings, msgwindow, taskbar};
 use crate::config::Config;
 use crate::popover::{anchor_to_screen, popover_position, AnchorRect};
@@ -51,15 +60,16 @@ const PANEL_CLASS: &str = "TopLevelWindowForOverflowXamlIsland";
 const CHEVRON_CLASS: &str = "SystemTray.NormalButton";
 /// Between the tile and the panel (DIPs).
 const GAP_DIP: f64 = 8.0;
-/// A tray whose top is this close to its monitor's bottom already sits off-screen (auto-hide).
-const OFFSCREEN_SLACK: i32 = 4;
+/// The longest the tray stays shown (and the guard suspended) for one press: show → find →
+/// invoke. Past it the press gives up, and Taskbar settings open instead.
+const PRESS_CAP: Duration = Duration::from_millis(150);
 /// UI Automation needs a moment after the show (the spike found the chevron 64–67 ms later):
-/// retry the search this often, for at most this long.
+/// the search is retried this often within [`PRESS_CAP`].
 const FIND_RETRY: Duration = Duration::from_millis(15);
-const FIND_BUDGET: Duration = Duration::from_millis(250);
-/// Caps on one UI Automation call, so a hung Explorer can't keep the tray shown for long.
-const UIA_CONNECTION_TIMEOUT_MS: u32 = 300;
-const UIA_TRANSACTION_TIMEOUT_MS: u32 = 500;
+/// Each UI Automation call is capped by the press time left, but never below this.
+const UIA_MIN_TIMEOUT_MS: u32 = 10;
+/// After a press found no chevron, clicks go straight to Taskbar settings for this long.
+const NO_CHEVRON_MEMORY: Duration = Duration::from_secs(10);
 /// How long to wait for the panel to show after a press before giving up on placing it.
 const PANEL_WAIT_MS: u32 = 1000;
 /// A panel that hid this recently was closed by the press of the click being handled (Windows
@@ -98,6 +108,31 @@ fn pick_chevron(names: &[String]) -> Option<usize> {
     names.iter().position(|n| n.to_lowercase().contains("hidden icons")).or((!names.is_empty()).then_some(0))
 }
 
+/// The next step of the chevron search, given the press time `left` and whether this attempt
+/// `found` it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    Invoke,
+    /// Search again after [`FIND_RETRY`].
+    Retry,
+    /// Out of time: hide the tray, resume the guard, open Taskbar settings.
+    GiveUp,
+}
+
+fn attempt_plan(left: Duration, found: bool) -> Attempt {
+    match found {
+        true if !left.is_zero() => Attempt::Invoke,
+        false if left > FIND_RETRY => Attempt::Retry,
+        _ => Attempt::GiveUp,
+    }
+}
+
+/// Whether a press for Explorer `pid` at `now` can go straight to Taskbar settings: that
+/// Explorer's chevron was missing less than [`NO_CHEVRON_MEMORY`] ago.
+fn chevron_known_missing(missing: Option<(u32, Instant)>, pid: u32, now: Instant) -> bool {
+    missing.is_some_and(|(p, at)| p == pid && now.saturating_duration_since(at) < NO_CHEVRON_MEMORY)
+}
+
 /// The chevron couldn't be found: the hidden-icon menu is off, or Windows changed its tree.
 #[derive(Debug)]
 struct NoChevron;
@@ -115,34 +150,116 @@ trait ChevronSteps {
     /// `Shell_TrayWnd`, found afresh (it changes on every Explorer restart).
     fn tray(&self) -> anyhow::Result<isize>;
     fn tray_visible(&self, tray: isize) -> bool;
-    /// Moves the tray below its monitor unless it already sits there; returns where it was if
-    /// it moved, so [`ChevronSteps::hide`] can put it back.
-    fn ensure_offscreen(&self, tray: isize) -> anyhow::Result<Option<Rect>>;
+    /// Everything that can be readied before the tray is shown (UI Automation and its search
+    /// condition); refuses when Explorer's tray thread is hung.
+    fn prepare(&self, tray: isize) -> anyhow::Result<()>;
+    /// [`taskbar::hidden_state`].
+    fn hidden_state(&self) -> Option<HiddenState>;
+    /// [`taskbar::still_hidden`].
+    fn still_hidden(&self, found: HiddenState) -> bool;
+    /// Moves the tray below the virtual screen unless it already sits there; returns where it
+    /// was if it moved, for [`ChevronSteps::put_back`].
+    fn move_offscreen(&self, tray: isize) -> anyhow::Result<Option<Rect>>;
     fn show(&self, tray: isize);
-    /// `SW_HIDE`, then back to `moved_from` (while hidden) if [`ChevronSteps::ensure_offscreen`] moved it.
-    fn hide(&self, tray: isize, moved_from: Option<Rect>);
-    /// Finds the chevron with UI Automation and invokes it.
-    fn invoke_chevron(&self, tray: isize) -> anyhow::Result<()>;
+    fn hide(&self, tray: isize);
+    fn put_back(&self, tray: isize, to: Rect);
+    /// Finds the chevron with UI Automation and invokes it, before `deadline`.
+    fn invoke_chevron(&self, tray: isize, deadline: Instant) -> anyhow::Result<()>;
 }
 
-/// Presses the chevron. A hidden tray is shown for the press only, with the guard suspended;
-/// both are undone on every path, an error or a panic included (drops run while unwinding: the
-/// tray is hidden and put back first, then the guard resumes).
+/// Presses the chevron. UI Automation is readied first, outside the op lock and before anything
+/// is shown. Then, holding the op lock (a quit or restore waits for the press, ≤ [`PRESS_CAP`]):
+/// a visible tray (Auto-hide mode) is pressed as it is; a hidden one is moved off-screen, shown
+/// with the guard suspended, pressed within [`PRESS_CAP`] of the show, and cleaned up on every
+/// path, a panic included (drops run while unwinding, in reverse order: the tray is hidden and put
+/// back, the guard resumes, then the lock is released).
+///
+/// The cleanup hides the tray again only if the taskbar is still in the hidden state the press
+/// found ([`taskbar::still_hidden`]). A restore that ran anyway (the panic hook, or
+/// `WM_ENDSESSION`, which don't wait for the lock forever) showed the trays for good, and hiding
+/// one again would leave the user without a taskbar after the dock quits.
 fn press_chevron(steps: &impl ChevronSteps) -> anyhow::Result<()> {
     let tray = steps.tray()?;
+    steps.prepare(tray)?;
+    let _ops = taskbar::lock_ops();
     if steps.tray_visible(tray) {
-        // Auto-hide mode, or a taskbar we never hid: the chevron is reachable as it is.
-        return steps.invoke_chevron(tray);
+        return steps.invoke_chevron(tray, Instant::now() + PRESS_CAP);
     }
+    let found = steps.hidden_state().context("Shell_TrayWnd is hidden, but not by the dock")?;
+    let moved_from = steps.move_offscreen(tray)?;
     let _suspension = taskbar::suspend_guard();
     debug_assert!(taskbar::guard_suspended(), "the guard must not re-hide the tray mid-press");
-    let moved_from = steps.ensure_offscreen(tray)?;
+    let deadline = Instant::now() + PRESS_CAP;
     steps.show(tray);
-    let _hide = OnDrop(|| steps.hide(tray, moved_from));
-    steps.invoke_chevron(tray)
+    let _cleanup = OnDrop(|| {
+        if steps.still_hidden(found) {
+            steps.hide(tray);
+        }
+        if let Some(r) = moved_from {
+            steps.put_back(tray, r);
+        }
+    });
+    steps.invoke_chevron(tray, deadline)
 }
 
-/// The real steps.
+/// UI Automation for the press, created once on the shell message thread and kept there.
+#[derive(Clone)]
+struct Uia {
+    automation: IUIAutomation,
+    /// Per-call timeouts (`IUIAutomation2`, Windows 8+).
+    timeouts: Option<IUIAutomation2>,
+    /// `ClassName == SystemTray.NormalButton`.
+    chevron_class: IUIAutomationCondition,
+}
+
+impl Uia {
+    fn new() -> anyhow::Result<Self> {
+        let automation: IUIAutomation =
+            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.context("creating UI Automation")?;
+        let timeouts = automation.cast::<IUIAutomation2>().ok();
+        let chevron_class = unsafe { automation.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(CHEVRON_CLASS)) }?;
+        Ok(Uia { automation, timeouts, chevron_class })
+    }
+
+    /// Caps the next UI Automation calls at the press time `left`.
+    fn limit(&self, left: Duration) {
+        if let Some(t) = &self.timeouts {
+            let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX).max(UIA_MIN_TIMEOUT_MS);
+            let _ = unsafe { t.SetConnectionTimeout(ms) };
+            let _ = unsafe { t.SetTransactionTimeout(ms) };
+        }
+    }
+}
+
+thread_local! {
+    /// [`Uia`], once created (shell message thread only).
+    static UIA: RefCell<Option<Uia>> = const { RefCell::new(None) };
+    /// Whether this thread has joined the MTA (it then stays in it for the app's life, so the
+    /// kept [`Uia`] stays valid).
+    static MTA: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Joins the multithreaded apartment once, so UI Automation's cross-process calls don't pump
+/// this thread's messages (the guard hook, the job queue) re-entrantly in the middle of a press.
+fn ensure_mta() {
+    if MTA.with(Cell::get) {
+        return;
+    }
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_err() {
+        // RPC_E_CHANGED_MODE: something made this an STA; UI Automation still works but pumps.
+        tracing::warn!("tray: the shell message thread isn't in the MTA ({hr:?}); UI Automation may pump messages mid-press");
+    }
+    MTA.with(|m| m.set(true));
+}
+
+/// The bottom of the virtual screen: below every monitor.
+fn virtual_screen_bottom() -> i32 {
+    unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+}
+
+/// The real steps. Calls on Explorer's windows are asynchronous; posted to its thread, they run
+/// in the order sent (move, then show; hide, then move back).
 struct Win32Steps;
 
 impl ChevronSteps for Win32Steps {
@@ -155,87 +272,84 @@ impl ChevronSteps for Win32Steps {
         unsafe { IsWindowVisible(HWND(tray as _)) }.as_bool()
     }
 
-    fn ensure_offscreen(&self, tray: isize) -> anyhow::Result<Option<Rect>> {
+    fn prepare(&self, tray: isize) -> anyhow::Result<()> {
+        if unsafe { IsHungAppWindow(HWND(tray as _)) }.as_bool() {
+            anyhow::bail!("Explorer's taskbar isn't responding");
+        }
+        ensure_mta();
+        if UIA.with(|u| u.borrow().is_some()) {
+            return Ok(());
+        }
+        let uia = Uia::new()?;
+        UIA.with(|u| *u.borrow_mut() = Some(uia));
+        Ok(())
+    }
+
+    fn hidden_state(&self) -> Option<HiddenState> {
+        taskbar::hidden_state()
+    }
+
+    fn still_hidden(&self, found: HiddenState) -> bool {
+        taskbar::still_hidden(found)
+    }
+
+    fn move_offscreen(&self, tray: isize) -> anyhow::Result<Option<Rect>> {
         let h = HWND(tray as _);
         let mut r = RECT::default();
         unsafe { GetWindowRect(h, &mut r) }.context("GetWindowRect(Shell_TrayWnd)")?;
         let rect = Rect::from(r);
-        let monitor = monitor_of(h).context("no monitor for Shell_TrayWnd")?;
+        let below = virtual_screen_bottom();
         // The live check reads this line: where the tray was before the brief show.
-        tracing::info!("tray: Shell_TrayWnd at {rect:?} before the show (monitor bottom {})", monitor.bottom);
-        if rect.top >= monitor.bottom - OFFSCREEN_SLACK {
+        tracing::info!("tray: Shell_TrayWnd at {rect:?} before the show (virtual screen bottom {below})");
+        if rect.top >= below {
             return Ok(None);
         }
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-        unsafe { SetWindowPos(h, None, rect.left, monitor.bottom, 0, 0, flags) }.context("moving Shell_TrayWnd off-screen")?;
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        unsafe { SetWindowPos(h, None, rect.left, below, 0, 0, flags) }.context("moving Shell_TrayWnd off-screen")?;
         Ok(Some(rect))
     }
 
     fn show(&self, tray: isize) {
-        let _ = unsafe { ShowWindow(HWND(tray as _), SW_SHOWNA) };
+        let _ = unsafe { ShowWindowAsync(HWND(tray as _), SW_SHOWNA) };
     }
 
-    fn hide(&self, tray: isize, moved_from: Option<Rect>) {
-        let h = HWND(tray as _);
-        let _ = unsafe { ShowWindow(h, SW_HIDE) };
-        if let Some(r) = moved_from {
-            let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
-            if let Err(e) = unsafe { SetWindowPos(h, None, r.left, r.top, 0, 0, flags) } {
-                tracing::warn!("tray: putting Shell_TrayWnd back at {r:?}: {e}");
-            }
+    fn hide(&self, tray: isize) {
+        let _ = unsafe { ShowWindowAsync(HWND(tray as _), SW_HIDE) };
+    }
+
+    fn put_back(&self, tray: isize, to: Rect) {
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        if let Err(e) = unsafe { SetWindowPos(HWND(tray as _), None, to.left, to.top, 0, 0, flags) } {
+            tracing::warn!("tray: putting Shell_TrayWnd back at {to:?}: {e}");
         }
     }
 
-    fn invoke_chevron(&self, tray: isize) -> anyhow::Result<()> {
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.context("creating UI Automation")?;
-        if let Ok(uia2) = uia.cast::<IUIAutomation2>() {
-            let _ = unsafe { uia2.SetConnectionTimeout(UIA_CONNECTION_TIMEOUT_MS) };
-            let _ = unsafe { uia2.SetTransactionTimeout(UIA_TRANSACTION_TIMEOUT_MS) };
-        }
-        let class = unsafe { uia.CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(CHEVRON_CLASS)) }?;
+    fn invoke_chevron(&self, tray: isize, deadline: Instant) -> anyhow::Result<()> {
+        let uia = UIA.with(|u| u.borrow().clone()).context("UI Automation isn't ready")?;
         let started = Instant::now();
         loop {
-            let root = unsafe { uia.ElementFromHandle(HWND(tray as _)) }.context("UI Automation: Shell_TrayWnd")?;
-            let found = unsafe { root.FindAll(TreeScope_Descendants, &class) }.context("UI Automation: FindAll")?;
+            uia.limit(deadline.saturating_duration_since(Instant::now()));
+            let root = unsafe { uia.automation.ElementFromHandle(HWND(tray as _)) }.context("UI Automation: Shell_TrayWnd")?;
+            let found = unsafe { root.FindAll(TreeScope_Descendants, &uia.chevron_class) }.context("UI Automation: FindAll")?;
             let n = unsafe { found.Length() }?;
             let names: Vec<String> = (0..n)
                 .map(|i| unsafe { found.GetElement(i).and_then(|e| e.CurrentName()) }.map(|b| b.to_string()).unwrap_or_default())
                 .collect();
-            if let Some(i) = pick_chevron(&names) {
-                let chevron = unsafe { found.GetElement(i as i32) }?;
-                let invoke: IUIAutomationInvokePattern = unsafe { chevron.GetCurrentPatternAs(UIA_InvokePatternId) }?;
-                unsafe { invoke.Invoke() }.context("UI Automation: Invoke")?;
-                tracing::info!(
-                    "tray: invoked {:?} ({n} tray button(s)) {} ms after the show",
-                    names[i],
-                    started.elapsed().as_millis()
-                );
-                return Ok(());
+            let chevron = pick_chevron(&names);
+            match attempt_plan(deadline.saturating_duration_since(Instant::now()), chevron.is_some()) {
+                Attempt::Invoke => {
+                    let i = chevron.unwrap_or(0);
+                    uia.limit(deadline.saturating_duration_since(Instant::now()));
+                    let element = unsafe { found.GetElement(i as i32) }?;
+                    let invoke: IUIAutomationInvokePattern = unsafe { element.GetCurrentPatternAs(UIA_InvokePatternId) }?;
+                    unsafe { invoke.Invoke() }.context("UI Automation: Invoke")?;
+                    tracing::info!("tray: invoked {:?} ({n} tray button(s)) {} ms after the show", names[i], started.elapsed().as_millis());
+                    return Ok(());
+                }
+                Attempt::Retry => std::thread::sleep(FIND_RETRY),
+                Attempt::GiveUp if chevron.is_none() => return Err(NoChevron.into()),
+                Attempt::GiveUp => anyhow::bail!("found the chevron too late ({} ms after the show)", started.elapsed().as_millis()),
             }
-            if started.elapsed() >= FIND_BUDGET {
-                return Err(NoChevron.into());
-            }
-            std::thread::sleep(FIND_RETRY);
-        }
-    }
-}
-
-/// `CoInitializeEx(MTA)` for one click on the shell message thread. Multithreaded, so UI
-/// Automation's cross-process calls don't pump this thread's messages (the guard hook, the job
-/// queue) re-entrantly in the middle of the press.
-struct Mta(bool);
-
-impl Mta {
-    fn init() -> Self {
-        Mta(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
-    }
-}
-
-impl Drop for Mta {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
         }
     }
 }
@@ -272,6 +386,8 @@ struct Watch {
     hidden_at: Option<Instant>,
     /// A click is closing the panel: its hide isn't the panel closing on its own.
     closing: bool,
+    /// The Explorer (pid) whose chevron a press last couldn't find, and when.
+    no_chevron: Option<(u32, Instant)>,
 }
 
 thread_local! {
@@ -300,7 +416,6 @@ pub fn tray_click(app: AppHandle, anchor: AnchorRect) {
 
 /// One click, on the shell message thread.
 fn on_click(app: &AppHandle, tile: Rect, edge: Edge, gap: i32) {
-    let _com = Mta::init();
     let steps = Win32Steps;
     let pid = steps.tray().map(window_pid).unwrap_or(0);
     let visible = pid != 0 && find_panel(pid).is_some_and(|p| unsafe { IsWindowVisible(HWND(p as _)) }.as_bool());
@@ -315,11 +430,19 @@ fn on_click(app: &AppHandle, tile: Rect, edge: Edge, gap: i32) {
             }
         }
         ClickPlan::Open => {
+            if WATCH.with(|w| chevron_known_missing(w.borrow().no_chevron, pid, Instant::now())) {
+                tracing::info!("tray: no chevron on this taskbar a moment ago; opening Taskbar settings without pressing");
+                open_taskbar_settings(app);
+                return;
+            }
             if pid != 0 {
                 watch_panel(pid, Target { tile, monitor: monitor_at(tile).unwrap_or(tile), edge, gap });
             }
             if let Err(e) = press_chevron(&steps) {
                 stop_watching();
+                if e.downcast_ref::<NoChevron>().is_some() {
+                    WATCH.with(|w| w.borrow_mut().no_chevron = Some((pid, Instant::now())));
+                }
                 tracing::warn!("tray: couldn't open Windows' hidden-icons panel ({e:#}); opening Taskbar settings instead");
                 open_taskbar_settings(app);
             }
@@ -479,10 +602,6 @@ fn monitor_info(mon: windows::Win32::Graphics::Gdi::HMONITOR) -> Option<Rect> {
     unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool().then(|| mi.rcMonitor.into())
 }
 
-fn monitor_of(hwnd: HWND) -> Option<Rect> {
-    monitor_info(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
-}
-
 fn monitor_at(r: Rect) -> Option<Rect> {
     let center = POINT { x: r.left + r.width() / 2, y: r.top + r.height() / 2 };
     monitor_info(unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) })
@@ -492,33 +611,45 @@ fn monitor_at(r: Rect) -> Option<Rect> {
 mod tests {
     use super::*;
     use crate::shell::taskbar::{self, SUSPENSION_TEST_LOCK};
-    use std::cell::RefCell;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::sync::PoisonError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, PoisonError};
+    use std::thread::JoinHandle;
 
     #[derive(Clone, Copy)]
     enum Invoke {
         Works,
         Fails,
         Panics,
+        /// A restore (quit, the panic hook, `WM_ENDSESSION`) completes during the press.
+        Restores,
+        RestoresThenPanics,
+        /// A quit on another thread starts during the press (it takes the op lock).
+        QuitsMidPress,
     }
 
-    /// Records each step, and whether the guard was suspended when the chevron was invoked.
+    /// Records each step (shared with a "quit" thread), and whether the guard was suspended when
+    /// the chevron was invoked.
     struct Fake {
         visible: bool,
         invoke: Invoke,
-        calls: RefCell<Vec<String>>,
+        restored: AtomicBool,
+        log: Arc<Mutex<Vec<String>>>,
+        quit: Mutex<Option<JoinHandle<()>>>,
     }
 
     impl Fake {
         fn new(visible: bool, invoke: Invoke) -> Self {
-            Fake { visible, invoke, calls: RefCell::new(Vec::new()) }
+            Fake { visible, invoke, restored: AtomicBool::new(false), log: Arc::default(), quit: Mutex::new(None) }
         }
         fn log(&self, s: &str) {
-            self.calls.borrow_mut().push(s.to_string());
+            self.log.lock().unwrap().push(s.to_string());
         }
         fn calls(&self) -> Vec<String> {
-            self.calls.borrow().clone()
+            if let Some(quit) = self.quit.lock().unwrap().take() {
+                quit.join().unwrap();
+            }
+            self.log.lock().unwrap().clone()
         }
     }
 
@@ -531,23 +662,55 @@ mod tests {
         fn tray_visible(&self, _tray: isize) -> bool {
             self.visible
         }
-        fn ensure_offscreen(&self, _tray: isize) -> anyhow::Result<Option<Rect>> {
+        fn prepare(&self, _tray: isize) -> anyhow::Result<()> {
+            self.log("prepare");
+            Ok(())
+        }
+        fn hidden_state(&self) -> Option<HiddenState> {
+            Some(HiddenState::for_test())
+        }
+        fn still_hidden(&self, _found: HiddenState) -> bool {
+            !self.restored.load(Ordering::SeqCst)
+        }
+        fn move_offscreen(&self, _tray: isize) -> anyhow::Result<Option<Rect>> {
             self.log("offscreen");
             Ok(Some(MOVED_FROM))
         }
         fn show(&self, _tray: isize) {
             self.log("show");
         }
-        fn hide(&self, _tray: isize, moved_from: Option<Rect>) {
-            assert_eq!(moved_from, Some(MOVED_FROM), "the tray goes back where it was");
+        fn hide(&self, _tray: isize) {
             self.log("hide");
         }
-        fn invoke_chevron(&self, _tray: isize) -> anyhow::Result<()> {
+        fn put_back(&self, _tray: isize, to: Rect) {
+            assert_eq!(to, MOVED_FROM, "the tray goes back where it was");
+            self.log("put back");
+        }
+        fn invoke_chevron(&self, _tray: isize, deadline: Instant) -> anyhow::Result<()> {
+            assert!(deadline <= Instant::now() + PRESS_CAP, "the search is capped at PRESS_CAP");
             self.log(if taskbar::guard_suspended() { "invoke (suspended)" } else { "invoke" });
             match self.invoke {
                 Invoke::Works => Ok(()),
                 Invoke::Fails => anyhow::bail!("UIA threw"),
                 Invoke::Panics => panic!("UIA panicked"),
+                Invoke::Restores => {
+                    self.restored.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+                Invoke::RestoresThenPanics => {
+                    self.restored.store(true, Ordering::SeqCst);
+                    panic!("UIA panicked; the panic hook restored the taskbar first");
+                }
+                Invoke::QuitsMidPress => {
+                    let log = self.log.clone();
+                    *self.quit.lock().unwrap() = Some(std::thread::spawn(move || {
+                        let _ops = taskbar::lock_ops();
+                        log.lock().unwrap().push("quit".into());
+                    }));
+                    std::thread::sleep(Duration::from_millis(50));
+                    self.log("invoke done");
+                    Ok(())
+                }
             }
         }
     }
@@ -555,7 +718,7 @@ mod tests {
     #[test]
     fn tray_op_resumes_guard_on_error_and_panic() {
         let _one_at_a_time = SUSPENSION_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        let shown_and_hidden = ["offscreen", "show", "invoke (suspended)", "hide"];
+        let shown_and_hidden = ["prepare", "offscreen", "show", "invoke (suspended)", "hide", "put back"];
 
         let fails = Fake::new(false, Invoke::Fails);
         assert!(press_chevron(&fails).is_err());
@@ -574,12 +737,62 @@ mod tests {
     }
 
     #[test]
+    fn tray_cleanup_never_rehides_after_restore() {
+        let _one_at_a_time = SUSPENSION_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        // The tray is put back where it was, but not hidden: the restore showed it for good.
+        let put_back_only = ["prepare", "offscreen", "show", "invoke (suspended)", "put back"];
+
+        let restores = Fake::new(false, Invoke::Restores);
+        assert!(press_chevron(&restores).is_ok());
+        assert_eq!(restores.calls(), put_back_only);
+        assert!(!taskbar::guard_suspended());
+
+        let panics = Fake::new(false, Invoke::RestoresThenPanics);
+        assert!(catch_unwind(AssertUnwindSafe(|| press_chevron(&panics))).is_err());
+        assert_eq!(panics.calls(), put_back_only, "not re-hidden while unwinding either");
+        assert!(!taskbar::guard_suspended());
+    }
+
+    #[test]
+    fn tray_press_and_quit_serialize() {
+        let _one_at_a_time = SUSPENSION_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let fake = Fake::new(false, Invoke::QuitsMidPress);
+        assert!(press_chevron(&fake).is_ok());
+        // The quit started mid-press but ran only after the press had hidden and put back the tray.
+        assert_eq!(fake.calls(), ["prepare", "offscreen", "show", "invoke (suspended)", "invoke done", "hide", "put back", "quit"]);
+    }
+
+    #[test]
     fn a_visible_tray_is_pressed_without_show_hide_or_suspension() {
         // Auto-hide mode (or a taskbar we never hid): the chevron is reachable as it is.
         let _one_at_a_time = SUSPENSION_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let fake = Fake::new(true, Invoke::Works);
         assert!(press_chevron(&fake).is_ok());
-        assert_eq!(fake.calls(), ["invoke"]);
+        assert_eq!(fake.calls(), ["prepare", "invoke"]);
+    }
+
+    #[test]
+    fn the_press_is_capped_at_150_ms() {
+        let ms = Duration::from_millis;
+        assert_eq!(PRESS_CAP, ms(150));
+        assert_eq!(attempt_plan(ms(100), true), Attempt::Invoke);
+        assert_eq!(attempt_plan(ms(1), true), Attempt::Invoke);
+        assert_eq!(attempt_plan(ms(0), true), Attempt::GiveUp, "found, but past the cap");
+        assert_eq!(attempt_plan(ms(100), false), Attempt::Retry);
+        assert_eq!(attempt_plan(ms(16), false), Attempt::Retry);
+        assert_eq!(attempt_plan(ms(15), false), Attempt::GiveUp, "no time left for another search");
+        assert_eq!(attempt_plan(ms(0), false), Attempt::GiveUp);
+    }
+
+    #[test]
+    fn a_missing_chevron_skips_the_press_for_a_while_on_the_same_explorer() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let missing = Some((42, t0));
+        assert!(chevron_known_missing(missing, 42, t0 + s(3)));
+        assert!(!chevron_known_missing(missing, 42, t0 + s(11)), "remembered for 10 s only");
+        assert!(!chevron_known_missing(missing, 43, t0 + s(3)), "Explorer restarted: try again");
+        assert!(!chevron_known_missing(None, 42, t0));
     }
 
     const FHD: Rect = Rect { left: 0, top: 0, right: 1920, bottom: 1080 };

@@ -10,17 +10,23 @@
 //! - a topmost, click-through, non-activating overlay over the dock's monitor, shown only while
 //!   animating and excluded from screen capture, which hosts one DWM [`Thumbnail`] per flight.
 //!
-//! A flight moves and shrinks the thumbnail from the window's frame (`DWMWA_EXTENDED_FRAME_BOUNDS`)
-//! into the icon over [`MINIMIZE_MS`], ease-in, fading out over its last third: one
-//! `DwmUpdateThumbnailProperties` per frame, paced by `DwmFlush`. At rest the thread blocks in
-//! `GetMessageW`. The shell message window keeps returning 0 for GETMINRECT.
+//! At GETMINRECT the window is already in its new state (gate run 1): iconic means it is being
+//! minimized ([`transition`]). Windows keeps the real window as it was until the answer comes, so:
+//! - **Minimize:** the thumbnail is registered and placed exactly over the window while the
+//!   overlay is still hidden, the overlay is shown, and one frame later (DWM has composed it) the
+//!   answer goes back; the real window then vanishes under its own thumbnail, which moves and
+//!   shrinks into the icon over [`MINIMIZE_MS`], ease-in, fading out over its last third (one
+//!   `DwmUpdateThumbnailProperties` per frame, paced by `DwmFlush`).
+//! - **Restore** ([`HOLD_RESTORE`]): the thumbnail grows from the icon to the window over
+//!   [`RESTORE_MS`] first, and only then is the answer sent, so the window appears as the grow
+//!   ends. The hold has a hard deadline and sleep-based pacing: another app is waiting on it.
 //!
-//! Restore is left unanswered (Windows' own restore animation) unless [`HOLD_RESTORE`] is on.
+//! At rest the thread blocks in `GetMessageW`. The shell message window keeps returning 0.
 //!
-//! **Gate first** (v2 plan D3 step 1): nothing is answered in normal runs until the live gate has
-//! passed ([`GATE_GO`]). `TILEBAR_MINANIM_GATE=1` runs the gate: it answers and flies whatever the
-//! setting says, tries the held restore, logs timings and leaves the overlay capturable so frame
-//! grabs can see it. Results go in the log.
+//! **Gate first** (v2 plan D3 step 1): until the live gate has passed ([`GATE_GO`]) the thread
+//! isn't even started. `TILEBAR_MINANIM_GATE=1` runs the gate: it answers and flies whatever the
+//! setting says, logs per-step timings and leaves the overlay capturable so frame grabs can see
+//! it. Results go in the log.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -31,9 +37,12 @@ use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Manager};
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
+};
 use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -41,7 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetWindowPlacement, GetWindowRect, IsIconic, IsWindow,
     IsWindowVisible, PeekMessageW, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW, SetLayeredWindowAttributes,
     SetWindowDisplayAffinity, SetWindowPos, ShowWindow, SystemParametersInfoW, ANIMATIONINFO, HSHELL_GETMINRECT, HTTRANSPARENT,
-    HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SPI_GETANIMATION, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SW_SHOWNA,
     SW_HIDE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WDA_EXCLUDEFROMCAPTURE, WINDOWPLACEMENT, WM_NCHITTEST, WM_QUIT, WNDCLASSEXW,
     WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
@@ -56,17 +66,26 @@ use crate::popover::{anchor_to_screen, AnchorRect};
 
 /// The minimize flight's length (v2 spec §10: 250 ms).
 pub const MINIMIZE_MS: u64 = 250;
-/// The held restore's grow (gate only, unless [`HOLD_RESTORE`]).
+/// The held restore's grow.
 pub const RESTORE_MS: u64 = 200;
+/// The held restore answers by this long after [`RESTORE_MS`] at the latest, whatever happens.
+const RESTORE_SLACK_MS: u64 = 50;
+/// Frame pacing during the held restore: a sleep, not `DwmFlush`, which can stall (display off,
+/// secure desktop) while another app waits on the answer.
+const HOLD_FRAME: Duration = Duration::from_millis(8);
+/// How long a minimize's answer waits for DWM to compose the first frame: one 60 Hz frame. A
+/// sleep, for the same reason as [`HOLD_FRAME`]: the minimizing app waits on the answer.
+const FIRST_FRAME_WAIT: Duration = Duration::from_millis(17);
 /// Whether the live gate passed (`spike-minrect.md`): the flight reads as "into the icon" and
 /// starts within a frame of Windows' fade. Until then GETMINRECT is never answered outside the
 /// gate, so Windows' own minimize animation plays and the Settings switch has no effect. Go: set
 /// true. No-go: leave false and set `Config::minimize_animation`'s default to false.
-const GATE_GO: bool = false;
+pub const GATE_GO: bool = false;
 /// Whether the restore's GETMINRECT is answered after a grow animation (held for [`RESTORE_MS`]).
-/// Off until the live gate shows Windows still honours a late answer without hanging the app
-/// (`spike-minrect.md`); then Windows' own restore animation plays.
-const HOLD_RESTORE: bool = false;
+/// Gate run 1 showed that Windows keeps the window as it was until the answer arrives, without
+/// hanging the app (`spike-minrect.md`). Like everything here, it only runs once [`GATE_GO`] (or
+/// in the gate).
+const HOLD_RESTORE: bool = true;
 /// The env var that turns on the live gate (`1`).
 const GATE_ENV: &str = "TILEBAR_MINANIM_GATE";
 /// The key under which the apps tile reports the visible apps area (`src/widgets/apps/iconRects.ts`).
@@ -108,6 +127,20 @@ pub fn should_answer(enabled: bool, dock_visible: bool, tracked: bool, has_icon:
     enabled && dock_visible && tracked && has_icon && anim_effects_on
 }
 
+/// Which way a window is going when GETMINRECT arrives for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transition {
+    Minimize,
+    Restore,
+}
+
+/// The transition for a window that is (`iconic_now`) or isn't iconic when GETMINRECT arrives. At
+/// that point the window is already in its new state (gate run 1): iconic while minimizing, not
+/// iconic while restoring.
+pub fn transition(iconic_now: bool) -> Transition {
+    if iconic_now { Transition::Minimize } else { Transition::Restore }
+}
+
 /// The thumbnail's opacity at linear progress `t` of a minimize: opaque, then fading to 0 over
 /// the last third.
 pub fn fade_out(t: f64) -> u8 {
@@ -117,6 +150,8 @@ pub fn fade_out(t: f64) -> u8 {
 
 /// One thumbnail in flight.
 struct Flight {
+    /// Tells a held restore's flight apart from the others.
+    id: u64,
     thumb: Thumbnail,
     /// Screen px.
     from: Rect,
@@ -153,9 +188,12 @@ struct Ctx {
     app: AppHandle,
     overlay: isize,
     gate: bool,
-    /// Where the overlay is while shown (its monitor's top-left); `None` while hidden.
-    origin: Option<(i32, i32)>,
+    /// The monitor the overlay is placed over (shown or not), so a show doesn't move it.
+    placed: Option<Rect>,
+    /// Whether the overlay is shown.
+    shown: bool,
     flights: Vec<Flight>,
+    next_id: u64,
 }
 
 thread_local! {
@@ -170,7 +208,11 @@ static SHELLHOOK: AtomicU32 = AtomicU32::new(0);
 pub fn start(app: AppHandle) {
     let gate = std::env::var(GATE_ENV).is_ok_and(|v| v == "1");
     if gate {
-        tracing::warn!("minanim: {GATE_ENV}=1: gate mode (held restore, timings logged, overlay capturable)");
+        tracing::warn!("minanim: {GATE_ENV}=1: gate mode (timings logged, overlay capturable)");
+    } else if !GATE_GO {
+        // gate pending: no shell hook, no thread, nothing to wake on every shell broadcast.
+        tracing::info!("minanim: off until the D3 gate passes");
+        return;
     }
     let spawned = std::thread::Builder::new().name("minanim".into()).spawn(move || thread_main(app, gate));
     if let Err(e) = spawned {
@@ -186,7 +228,8 @@ fn thread_main(app: AppHandle, gate: bool) {
             return;
         }
     };
-    CTX.with(|c| *c.borrow_mut() = Some(Ctx { app, overlay, gate, origin: None, flights: Vec::new() }));
+    CTX.with(|c| *c.borrow_mut() = Some(Ctx { app, overlay, gate, placed: None, shown: false, flights: Vec::new(), next_id: 0 }));
+    prewarm_overlay(overlay);
     if !unsafe { RegisterShellHookWindow(HWND(hook as _)) }.as_bool() {
         tracing::error!("minanim: RegisterShellHookWindow failed; minimize animation off");
         return;
@@ -242,8 +285,10 @@ fn create_windows(gate: bool) -> anyhow::Result<(isize, isize)> {
         let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP;
         let overlay = CreateWindowExW(ex, &overlay_class, &overlay_class, WS_POPUP, 0, 0, 0, 0, None, None, None, None)?;
         // A layered window shows nothing until its attributes are set; with no redirection bitmap
-        // only the thumbnails are visible.
-        SetLayeredWindowAttributes(overlay, COLORREF(0), 255, LWA_ALPHA)?;
+        // only the thumbnails are visible. A failure is logged on its own: the gate would show it.
+        if let Err(e) = SetLayeredWindowAttributes(overlay, COLORREF(0), 255, LWA_ALPHA) {
+            tracing::error!("minanim: SetLayeredWindowAttributes on the overlay: {e}");
+        }
         // Out of screenshots and the glass's backdrop capture. The gate leaves it in, so GDI frame
         // grabs can see the flight.
         if !gate && let Err(e) = SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE) {
@@ -301,18 +346,19 @@ fn minrect_hwnd(lp: LPARAM) -> Option<isize> {
 /// held restore). Returns whether it answered.
 fn on_getminrect(lp: LPARAM) -> bool {
     let arrived = Instant::now();
-    let Some(hwnd) = minrect_hwnd(lp) else { return false };
     let Some((app, overlay, gate)) = CTX.with(|c| c.borrow().as_ref().map(|c| (c.app.clone(), c.overlay, c.gate))) else {
         return false;
     };
     if !(GATE_GO || gate) {
         return false;
     }
-    let restoring = unsafe { IsIconic(HWND(hwnd as _)) }.as_bool();
-    if restoring && !(HOLD_RESTORE || gate) {
+    let Some(hwnd) = minrect_hwnd(lp) else { return false };
+    let kind = transition(unsafe { IsIconic(HWND(hwnd as _)) }.as_bool());
+    if kind == Transition::Restore && !(HOLD_RESTORE || gate) {
         return false;
     }
-    let Some(plan) = plan_flight(&app, hwnd, restoring, gate) else { return false };
+    let Some(plan) = plan_flight(&app, hwnd, kind, gate) else { return false };
+    let planned = Instant::now();
     let thumb = match Thumbnail::register(HWND(overlay as _), HWND(hwnd as _)) {
         Ok(t) => t,
         Err(e) => {
@@ -321,42 +367,96 @@ fn on_getminrect(lp: LPARAM) -> bool {
             return false;
         }
     };
-    let origin = show_overlay(overlay, plan.monitor);
-    let duration = Duration::from_millis(if restoring { RESTORE_MS } else { MINIMIZE_MS });
-    let flight = Flight { thumb, from: plan.from, to: plan.to, source: plan.source, start: Instant::now(), duration, grow: restoring };
-    // The first frame now, before answering: Windows' fade starts as soon as we return.
+    let registered = Instant::now();
+    let origin = (plan.monitor.left, plan.monitor.top);
+    let duration = Duration::from_millis(if kind == Transition::Restore { RESTORE_MS } else { MINIMIZE_MS });
+    let id = CTX
+        .with(|c| {
+            c.borrow_mut().as_mut().map(|c| {
+                c.next_id += 1;
+                c.next_id
+            })
+        })
+        .unwrap_or(0);
+    let grow = kind == Transition::Restore;
+    let flight = Flight { id, thumb, from: plan.from, to: plan.to, source: plan.source, start: Instant::now(), duration, grow };
+    // The first frame is set while the overlay may still be hidden, then the overlay is shown:
+    // nothing waits for DWM before it.
     flight.draw(Instant::now(), origin);
-    if gate {
-        tracing::info!(
-            "minanim gate: GETMINRECT 0x{hwnd:X} {} {:?} -> {:?}; first frame {} us after arrival",
-            if restoring { "restore" } else { "minimize" },
-            plan.from,
-            plan.to,
-            arrived.elapsed().as_micros()
-        );
-    }
-    if restoring {
-        // Held: the app's restore waits for this answer, so the window appears as the grow ends.
-        while flight.draw(Instant::now(), origin) {
-            if unsafe { DwmFlush() }.is_err() {
-                std::thread::sleep(Duration::from_millis(8));
-            }
+    let first_frame = Instant::now();
+    show_overlay(overlay, plan.monitor);
+    let shown = Instant::now();
+    CTX.with(|c| {
+        if let Some(c) = c.borrow_mut().as_mut() {
+            c.flights.push(flight);
         }
-        drop(flight);
-        if !animating() {
-            hide_overlay(overlay);
-        }
+    });
+    let us = |t: Instant, since: Instant| t.saturating_duration_since(since).as_micros();
+    if kind == Transition::Minimize {
+        // Answer once the first frame is on screen: the real window vanishes under its thumbnail.
+        std::thread::sleep(FIRST_FRAME_WAIT);
         if gate {
-            tracing::info!("minanim gate: restore answered {} ms after arrival", arrived.elapsed().as_millis());
+            tracing::info!(
+                "minanim gate: GETMINRECT 0x{hwnd:X} minimize {:?} -> {:?}: plan {} us, thumbnail {} us, first frame {} us, \
+                 overlay shown {} us, composed and answered {} us after arrival",
+                plan.from,
+                plan.to,
+                us(planned, arrived),
+                us(registered, planned),
+                us(first_frame, registered),
+                us(shown, first_frame),
+                arrived.elapsed().as_micros()
+            );
         }
     } else {
-        CTX.with(|c| {
-            if let Some(c) = c.borrow_mut().as_mut() {
-                c.flights.push(flight);
-            }
-        });
+        hold_restore(id, duration);
+        if gate {
+            tracing::info!(
+                "minanim gate: GETMINRECT 0x{hwnd:X} restore {:?} -> {:?}: plan {} us, thumbnail {} us, first frame {} us, \
+                 overlay shown {} us; answered {} ms after arrival",
+                plan.from,
+                plan.to,
+                us(planned, arrived),
+                us(registered, planned),
+                us(first_frame, registered),
+                us(shown, first_frame),
+                arrived.elapsed().as_millis()
+            );
+        }
     }
     true
+}
+
+/// The held restore: draws every flight (this one and any minimize in progress) until flight `id`
+/// is done, then returns so the answer goes out. Bounded by a hard deadline, paced by a sleep.
+fn hold_restore(id: u64, duration: Duration) {
+    let deadline = Instant::now() + duration + Duration::from_millis(RESTORE_SLACK_MS);
+    loop {
+        draw_frame();
+        let alive = CTX.with(|c| c.borrow().as_ref().is_some_and(|c| c.flights.iter().any(|f| f.id == id)));
+        if !alive {
+            return;
+        }
+        if Instant::now() >= deadline {
+            tracing::warn!("minanim: the held restore ran past its deadline; answering now");
+            remove_flight(id);
+            return;
+        }
+        std::thread::sleep(HOLD_FRAME);
+    }
+}
+
+fn remove_flight(id: u64) {
+    let (removed, empty, overlay) = CTX.with(|c| {
+        let mut c = c.borrow_mut();
+        let Some(c) = c.as_mut() else { return (None, false, 0) };
+        let removed = c.flights.iter().position(|f| f.id == id).map(|i| c.flights.remove(i));
+        (removed, c.flights.is_empty(), c.overlay)
+    });
+    drop(removed);
+    if empty {
+        hide_overlay(overlay);
+    }
 }
 
 /// Where a flight goes, in screen px.
@@ -370,7 +470,7 @@ struct Plan {
 
 /// Everything [`should_answer`] needs, then the flight's ends. Never waits on a lock: this runs
 /// inside another app's minimize, which waits for the answer.
-fn plan_flight(app: &AppHandle, hwnd: isize, restoring: bool, gate: bool) -> Option<Plan> {
+fn plan_flight(app: &AppHandle, hwnd: isize, kind: Transition, gate: bool) -> Option<Plan> {
     let enabled = gate || app.state::<Mutex<Config>>().try_lock().is_ok_and(|c| c.minimize_animation);
     let dock = dock_window::hwnd();
     let dock_visible = !dock.is_invalid() && unsafe { IsWindowVisible(dock) }.as_bool();
@@ -398,12 +498,15 @@ fn plan_flight(app: &AppHandle, hwnd: isize, restoring: bool, gate: bool) -> Opt
         icons.iter().filter(|(k, _)| k.as_str() != APPS_AREA_KEY).map(|(k, a)| (k.clone(), to_screen(*a))).collect();
     let icon = target_rect(&screen_icons, &key, area);
     let monitor = monitor_rect(monitor_handle(dock))?;
-    if restoring {
-        let window = restored_rect(hwnd)?;
-        Some(Plan { from: icon, to: window, source: None, monitor })
-    } else {
-        let frame = frame_bounds(hwnd)?;
-        Some(Plan { from: frame, to: icon, source: source_crop(hwnd, frame), monitor })
+    match kind {
+        // Already iconic: its own rect is the minimized caption, so it flies from where it
+        // was shown (its placement), the whole window's image.
+        Transition::Minimize => Some(Plan { from: restored_rect(hwnd)?, to: icon, source: None, monitor }),
+        // Already restored (but not shown until the answer): it grows into its visible frame.
+        Transition::Restore => match frame_bounds(hwnd) {
+            Some(frame) => Some(Plan { from: icon, to: frame, source: source_crop(hwnd, frame), monitor }),
+            None => Some(Plan { from: icon, to: restored_rect(hwnd)?, source: None, monitor }),
+        },
     }
 }
 
@@ -448,9 +551,9 @@ fn source_crop(hwnd: isize, frame: Rect) -> Option<Rect> {
     Some(Rect { left: frame.left - wr.left, top: frame.top - wr.top, right: frame.right - wr.left, bottom: frame.bottom - wr.top })
 }
 
-/// Where a minimized window will reappear: its monitor's work area if it restores maximized,
-/// else its normal rect (workspace coordinates, offset by the work area's origin). Approximate:
-/// used only for the held restore's grow.
+/// Where a minimized window was (and will reappear): its monitor's work area if it restores
+/// maximized, else its normal rect (workspace coordinates, offset by the work area's origin).
+/// Approximate on a monitor whose work area doesn't start at its top-left corner.
 fn restored_rect(hwnd: isize) -> Option<Rect> {
     let mut wp = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     unsafe { GetWindowPlacement(HWND(hwnd as _), &mut wp) }.ok()?;
@@ -464,32 +567,63 @@ fn restored_rect(hwnd: isize) -> Option<Rect> {
     Some(Rect { left: normal.left + dx, top: normal.top + dy, right: normal.right + dx, bottom: normal.bottom + dy })
 }
 
-/// Shows the overlay over `monitor` (topmost, above the dock) unless it already is; returns its
-/// client origin.
-fn show_overlay(overlay: isize, monitor: Rect) -> (i32, i32) {
-    let shown = CTX.with(|c| c.borrow().as_ref().and_then(|c| c.origin));
-    if let Some(origin) = shown {
-        return origin;
-    }
-    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+/// Places the overlay (hidden) over the dock's monitor and shows and hides it once, so neither the
+/// first placement nor a first show lands inside a GETMINRECT.
+fn prewarm_overlay(overlay: isize) {
+    let dock = dock_window::hwnd();
+    let mon = if dock.is_invalid() {
+        unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) }
+    } else {
+        monitor_handle(dock)
+    };
+    let Some(monitor) = monitor_rect(mon) else { return };
     let h = HWND(overlay as _);
+    let flags = SWP_NOACTIVATE;
     if let Err(e) = unsafe { SetWindowPos(h, Some(HWND_TOPMOST), monitor.left, monitor.top, monitor.width(), monitor.height(), flags) } {
-        tracing::warn!("minanim: showing the overlay: {e}");
+        tracing::warn!("minanim: placing the overlay: {e}");
+        return;
     }
-    let origin = (monitor.left, monitor.top);
+    unsafe {
+        let _ = ShowWindow(h, SW_SHOWNA);
+        let _ = ShowWindow(h, SW_HIDE);
+    }
     CTX.with(|c| {
         if let Some(c) = c.borrow_mut().as_mut() {
-            c.origin = Some(origin);
+            c.placed = Some(monitor);
         }
     });
-    origin
+}
+
+/// Shows the overlay over `monitor`, topmost (above the dock), unless it is already shown. It
+/// moves only if it was placed over another monitor.
+fn show_overlay(overlay: isize, monitor: Rect) {
+    let (shown, placed) = CTX.with(|c| c.borrow().as_ref().map_or((false, None), |c| (c.shown, c.placed)));
+    if shown {
+        return;
+    }
+    let h = HWND(overlay as _);
+    let result = if placed == Some(monitor) {
+        unsafe { SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) }
+    } else {
+        let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+        unsafe { SetWindowPos(h, Some(HWND_TOPMOST), monitor.left, monitor.top, monitor.width(), monitor.height(), flags) }
+    };
+    if let Err(e) = result {
+        tracing::warn!("minanim: showing the overlay: {e}");
+    }
+    CTX.with(|c| {
+        if let Some(c) = c.borrow_mut().as_mut() {
+            c.shown = true;
+            c.placed = Some(monitor);
+        }
+    });
 }
 
 fn hide_overlay(overlay: isize) {
     let _ = unsafe { ShowWindow(HWND(overlay as _), SW_HIDE) };
     CTX.with(|c| {
         if let Some(c) = c.borrow_mut().as_mut() {
-            c.origin = None;
+            c.shown = false;
         }
     });
 }
@@ -497,12 +631,12 @@ fn hide_overlay(overlay: isize) {
 /// Draws every flight's frame; drops (unregisters) the finished ones and hides the overlay when
 /// none is left.
 fn draw_frame() {
-    let Some((mut flights, overlay, origin)) =
-        CTX.with(|c| c.borrow_mut().as_mut().map(|c| (std::mem::take(&mut c.flights), c.overlay, c.origin)))
+    let Some((mut flights, overlay, placed)) =
+        CTX.with(|c| c.borrow_mut().as_mut().map(|c| (std::mem::take(&mut c.flights), c.overlay, c.placed)))
     else {
         return;
     };
-    let origin = origin.unwrap_or((0, 0));
+    let origin = placed.map_or((0, 0), |m| (m.left, m.top));
     let now = Instant::now();
     flights.retain(|f| f.draw(now, origin));
     let empty = CTX.with(|c| {
@@ -589,6 +723,13 @@ mod tests {
     #[test]
     fn should_answer_false_when_animation_effects_off() {
         assert!(!should_answer(true, true, true, true, false));
+    }
+
+    #[test]
+    fn iconic_at_getminrect_means_minimize() {
+        // Gate run 1: at GETMINRECT the window is already in its new state.
+        assert_eq!(transition(true), Transition::Minimize);
+        assert_eq!(transition(false), Transition::Restore);
     }
 
     #[test]

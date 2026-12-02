@@ -87,37 +87,31 @@ function Card({ w, onActivate }: { w: PreviewWindow; onActivate: () => void }) {
   );
 }
 
-const nextFrame: (cb: () => void) => number =
-  typeof requestAnimationFrame === 'function' ? (cb) => requestAnimationFrame(cb) : (cb) => window.setTimeout(cb, 16);
-const cancelFrame: (id: number) => void =
-  typeof cancelAnimationFrame === 'function' ? (id) => cancelAnimationFrame(id) : (id) => window.clearTimeout(id);
-
 /**
  * Reports every thumbnail box (`[data-preview-slot]`) to Rust after each render of new cards and
- * whenever the window is resized, at most once per animation frame.
+ * whenever the window is resized, only when a box moved. Never through `requestAnimationFrame`:
+ * the window stays hidden until Rust gets the first report, and a hidden window may never run
+ * an animation frame. The first report goes from the layout effect (layout is done; reading a
+ * rect forces it); later ones from the ResizeObserver, whose callbacks run after layout.
  */
 function useSlotReports(root: RefObject<HTMLDivElement | null>, shown: PreviewWindows | undefined) {
   useLayoutEffect(() => {
     const el = root.current;
     if (!el || !shown) return;
-    let frame = 0;
+    let last = '';
     const report = () => {
-      frame = 0;
       const slots: Array<[number, AnchorRect]> = [...el.querySelectorAll<HTMLElement>('[data-preview-slot]')].map((n) => {
         const r = n.getBoundingClientRect();
         return [Number(n.dataset.previewSlot), { x: r.left, y: r.top, width: r.width, height: r.height }];
       });
+      const sig = JSON.stringify(slots);
+      if (sig === last) return;
+      last = sig;
       cmd.setPreviewSlots(slots).catch(warn('set_preview_slots'));
     };
-    const schedule = () => {
-      if (!frame) frame = nextFrame(report);
-    };
-    schedule();
-    const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(schedule);
+    report();
+    const ro = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(report);
     ro?.observe(el);
-    return () => {
-      if (frame) cancelFrame(frame);
-      ro?.disconnect();
-    };
+    return () => ro?.disconnect();
   }, [root, shown]);
 }
