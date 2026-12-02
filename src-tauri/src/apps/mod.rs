@@ -314,6 +314,8 @@ impl Worker {
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
         self.note_foreground(&[fg]);
         self.enumerate();
+        // Windows count as tracked from now on: the minimize animation caches the one in front.
+        crate::shell::minanim::apps_ready();
         self.publish();
         while let Ok(first) = rx.recv() {
             let mut batch = Batch::default();

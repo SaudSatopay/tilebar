@@ -32,7 +32,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -87,6 +87,10 @@ const BURST_GAP: Duration = Duration::from_millis(50);
 const FRAME: Duration = Duration::from_millis(8);
 /// How many recently active windows keep a thumbnail registered ahead of time.
 const THUMB_CACHE: usize = 8;
+/// A window that activated before the dock tracked it (the apps service adds a new window 40 ms
+/// or more later) is re-checked this long after, up to [`RECHECKS`] times, then cached.
+const RECHECK_AFTER: Duration = Duration::from_millis(100);
+const RECHECKS: u8 = 3;
 /// Whether the live gate passed (`spike-minrect.md`): the flight reads as "into the icon" and
 /// starts within a frame of Windows' fade. Until then GETMINRECT is never answered outside the
 /// gate, so Windows' own minimize animation plays and the Settings switch has no effect. Go: set
@@ -221,6 +225,7 @@ impl<T> ThumbCache<T> {
         self.entries.drain(..).map(|(_, v)| v).collect()
     }
 
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -242,6 +247,132 @@ pub fn preregister_plan(enabled: bool, tracked: bool, cached: bool) -> Prereg {
         (false, _) => Prereg::Skip,
         (true, true) => Prereg::Touch,
         (true, false) => Prereg::Register,
+    }
+}
+
+/// Windows to re-check because they activated before the dock tracked them: each is due
+/// [`RECHECK_AFTER`] after its activation, then again, up to [`RECHECKS`] times in all.
+#[derive(Debug, Default)]
+pub struct Rechecks {
+    /// (window, when due, tries left).
+    items: Vec<(isize, Instant, u8)>,
+}
+
+impl Rechecks {
+    pub fn schedule(&mut self, hwnd: isize, now: Instant) {
+        self.done(hwnd);
+        self.items.push((hwnd, now + RECHECK_AFTER, RECHECKS));
+    }
+
+    pub fn next_due(&self) -> Option<Instant> {
+        self.items.iter().map(|&(_, due, _)| due).min()
+    }
+
+    /// The windows due at `now`; each stays scheduled for another try while it has tries left
+    /// (until [`Rechecks::done`]).
+    pub fn take_due(&mut self, now: Instant) -> Vec<isize> {
+        let mut due = Vec::new();
+        self.items.retain_mut(|(hwnd, at, left)| {
+            if *at > now {
+                return true;
+            }
+            due.push(*hwnd);
+            *left -= 1;
+            *at += RECHECK_AFTER;
+            *left > 0
+        });
+        due
+    }
+
+    /// No more re-checks for `hwnd` (cached, or gone).
+    pub fn done(&mut self, hwnd: isize) {
+        self.items.retain(|&(h, _, _)| h != hwnd);
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// What the thumbnail worker needs from DWM and the apps service; faked in tests.
+struct WorkerEnv<'a, T> {
+    cache: &'a Mutex<ThumbCache<T>>,
+    /// The animation is on (the setting, or the gate).
+    enabled: &'a dyn Fn() -> bool,
+    tracked: &'a dyn Fn(isize) -> bool,
+    alive: &'a dyn Fn(isize) -> bool,
+    /// Registers the window's thumbnail on the overlay, hidden (the ~100 ms call).
+    register: &'a dyn Fn(isize) -> Option<T>,
+    /// Hides a thumbnail that comes back from a flight.
+    hide: &'a dyn Fn(&T),
+}
+
+fn lock<T>(m: &Mutex<ThumbCache<T>>) -> MutexGuard<'_, ThumbCache<T>> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A window became active, or the apps service has its first window list (then `hwnd` is the
+/// window in front). Returns the thumbnails to drop (unregister) outside the lock.
+fn worker_activated<T>(env: &WorkerEnv<'_, T>, rechecks: &mut Rechecks, hwnd: isize, now: Instant) -> Vec<T> {
+    if !(env.enabled)() {
+        rechecks.clear();
+        return lock(env.cache).clear();
+    }
+    // Prune windows gone or no longer tracked, checked with the lock released (GETMINRECT only
+    // `try_lock`s it).
+    let keys = lock(env.cache).keys();
+    let stale: Vec<isize> = keys.into_iter().filter(|&k| !(env.alive)(k) || !(env.tracked)(k)).collect();
+    let mut out = if stale.is_empty() { Vec::new() } else { lock(env.cache).retain(|k| !stale.contains(&k)) };
+    if hwnd == 0 || !(env.alive)(hwnd) {
+        return out;
+    }
+    let tracked = (env.tracked)(hwnd);
+    let cached = lock(env.cache).contains(hwnd);
+    match preregister_plan(true, tracked, cached) {
+        Prereg::Touch => {
+            lock(env.cache).touch(hwnd);
+            rechecks.done(hwnd);
+        }
+        Prereg::Register => {
+            out.extend(register_into(env, hwnd));
+            rechecks.done(hwnd);
+        }
+        // Not tracked (yet): a new window is added by the apps service 40 ms or more later.
+        Prereg::Skip => rechecks.schedule(hwnd, now),
+    }
+    out
+}
+
+/// Registers `hwnd`'s thumbnail (no lock held) and caches it; returns what it displaced.
+fn register_into<T>(env: &WorkerEnv<'_, T>, hwnd: isize) -> Vec<T> {
+    match (env.register)(hwnd) {
+        Some(t) => lock(env.cache).insert(hwnd, t),
+        None => Vec::new(),
+    }
+}
+
+/// The re-checks due at `now`: a window the dock tracks by now is registered and cached.
+fn worker_rechecks_due<T>(env: &WorkerEnv<'_, T>, rechecks: &mut Rechecks, now: Instant) -> Vec<T> {
+    let mut out = Vec::new();
+    for hwnd in rechecks.take_due(now) {
+        if !(env.alive)(hwnd) || !(env.enabled)() || lock(env.cache).contains(hwnd) {
+            rechecks.done(hwnd);
+        } else if (env.tracked)(hwnd) {
+            out.extend(register_into(env, hwnd));
+            rechecks.done(hwnd);
+        }
+    }
+    out
+}
+
+/// A flight's thumbnail of `hwnd` is back: cached again (hidden), or dropped if the window is
+/// gone, untracked, or the animation is off.
+fn worker_returned<T>(env: &WorkerEnv<'_, T>, hwnd: isize, t: T) -> Vec<T> {
+    if (env.alive)(hwnd) && (env.tracked)(hwnd) && (env.enabled)() {
+        (env.hide)(&t);
+        lock(env.cache).insert(hwnd, t)
+    } else {
+        vec![t]
     }
 }
 
@@ -338,15 +469,25 @@ enum ThumbJob {
     Destroyed(isize),
     /// A flight is over: back into the cache (invisible), or dropped if the window is gone.
     Return(Thumbnail),
+    /// The apps service has its first window list: the window in front can be cached now.
+    AppsReady,
+}
+
+/// The worker's channel while it runs, for [`apps_ready`] (other threads).
+static WORKER: Mutex<Option<Sender<ThumbJob>>> = Mutex::new(None);
+
+/// The apps service has enumerated its first window list. Until then no window counts as
+/// tracked, so the window in front at startup is (re)considered now. A no-op without the worker
+/// (the animation is gate-pending).
+pub fn apps_ready() {
+    if let Some(tx) = WORKER.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        let _ = tx.send(ThumbJob::AppsReady);
+    }
 }
 
 /// The pre-registered thumbnails, on the overlay. The worker locks it (briefly, never across a DWM
 /// call); the GETMINRECT path only `try_lock`s it, falling back to registering on a miss.
 static CACHE: Mutex<ThumbCache<Thumbnail>> = Mutex::new(ThumbCache::new(THUMB_CACHE));
-
-fn cache() -> MutexGuard<'static, ThumbCache<Thumbnail>> {
-    CACHE.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
@@ -369,21 +510,26 @@ pub fn start(app: AppHandle) {
         tracing::info!("minanim: off until the D3 gate passes");
         return;
     }
-    let spawned = std::thread::Builder::new().name("minanim".into()).spawn(move || thread_main(app, gate));
+    // The worker's channel exists before the services start, so the apps service's first
+    // `apps_ready` can't be lost; jobs queue until the worker runs.
+    let (thumbs, jobs) = mpsc::channel();
+    *WORKER.lock().unwrap_or_else(PoisonError::into_inner) = Some(thumbs.clone());
+    let spawned = std::thread::Builder::new().name("minanim".into()).spawn(move || thread_main(app, gate, thumbs, jobs));
     if let Err(e) = spawned {
+        WORKER.lock().unwrap_or_else(PoisonError::into_inner).take();
         tracing::error!("minanim: could not start its thread: {e}");
     }
 }
 
-fn thread_main(app: AppHandle, gate: bool) {
+fn thread_main(app: AppHandle, gate: bool, thumbs: Sender<ThumbJob>, jobs: Receiver<ThumbJob>) {
     let (hook, overlay) = match create_windows(gate) {
         Ok(w) => w,
         Err(e) => {
+            WORKER.lock().unwrap_or_else(PoisonError::into_inner).take();
             tracing::error!("minanim: {e:#}; minimize animation off");
             return;
         }
     };
-    let (thumbs, jobs) = mpsc::channel();
     let worker_app = app.clone();
     if let Err(e) = std::thread::Builder::new().name("minanim-thumbs".into()).spawn(move || thumbs_worker(worker_app, overlay, gate, jobs)) {
         tracing::warn!("minanim: no thumbnail worker ({e}); every flight registers its own");
@@ -397,6 +543,7 @@ fn thread_main(app: AppHandle, gate: bool) {
     let _ = thumbs.send(ThumbJob::Activated(unsafe { GetForegroundWindow() }.0 as isize));
     if !unsafe { RegisterShellHookWindow(HWND(hook as _)) }.as_bool() {
         tracing::error!("minanim: RegisterShellHookWindow failed; minimize animation off");
+        stop();
         return;
     }
     tracing::info!("minanim: ready (hook 0x{hook:X}, overlay 0x{overlay:X})");
@@ -436,65 +583,64 @@ fn thread_main(app: AppHandle, gate: bool) {
 /// The thread is ending: drops the flights and closes the worker's channel, which then drops
 /// every cached thumbnail.
 fn stop() {
+    WORKER.lock().unwrap_or_else(PoisonError::into_inner).take();
     let ctx = CTX.with(|c| c.borrow_mut().take());
     drop(ctx);
 }
 
 /// The thumbnail worker: pre-registers (invisible) the thumbnail of each tracked window that
-/// becomes active, keeps the [`THUMB_CACHE`] most recent, drops those of destroyed or untracked
-/// windows, takes flights' thumbnails back, and empties the cache when the animation is off and
-/// when it stops (the channel closes).
+/// becomes active, re-checks a window that activated before the dock tracked it, caches the window
+/// in front once the apps service has its first window list, keeps the [`THUMB_CACHE`] most
+/// recent, drops those of destroyed or untracked windows, takes flights' thumbnails back, and
+/// empties the cache when the animation is off and when it stops (the channel closes). At rest it
+/// blocks on the channel; re-checks only bound the wait while some are pending.
 fn thumbs_worker(app: AppHandle, overlay: isize, gate: bool, jobs: Receiver<ThumbJob>) {
     let tracked = |hwnd: isize| app.try_state::<Arc<AppsService>>().is_some_and(|a| a.try_item_key_of(hwnd).is_some());
     let enabled = || gate || app.state::<Mutex<Config>>().lock().unwrap_or_else(PoisonError::into_inner).minimize_animation;
-    for job in jobs {
-        let dropped: Vec<Thumbnail> = match job {
-            ThumbJob::Activated(hwnd) => {
-                let enabled = enabled();
-                if !enabled {
-                    cache().clear()
-                } else {
-                    // Prune first: windows gone or no longer tracked.
-                    let stale: Vec<isize> = cache().keys().into_iter().filter(|&k| !alive(k) || !tracked(k)).collect();
-                    let mut out = cache().retain(|k| !stale.contains(&k));
-                    let plan = {
-                        let mut c = cache();
-                        let plan = preregister_plan(enabled, hwnd != 0 && tracked(hwnd), c.contains(hwnd));
-                        if plan == Prereg::Touch {
-                            c.touch(hwnd);
-                        }
-                        plan
-                    };
-                    if plan == Prereg::Register {
-                        // The slow call, with no lock held.
-                        match Thumbnail::register(HWND(overlay as _), HWND(hwnd as _)) {
-                            Ok(t) => {
-                                hide_thumb(&t);
-                                let mut c = cache();
-                                out.extend(c.insert(hwnd, t));
-                                tracing::debug!("minanim: pre-registered 0x{hwnd:X} ({} cached)", c.len());
-                            }
-                            Err(e) => tracing::debug!("minanim: pre-registering 0x{hwnd:X}: {e}"),
-                        }
-                    }
-                    out
-                }
-            }
-            ThumbJob::Destroyed(hwnd) => cache().take(hwnd).into_iter().collect(),
-            ThumbJob::Return(t) => {
-                let hwnd = t.source();
-                if alive(hwnd) && tracked(hwnd) && enabled() {
-                    hide_thumb(&t);
-                    cache().insert(hwnd, t)
-                } else {
-                    vec![t]
-                }
-            }
+    let register = |hwnd: isize| match Thumbnail::register(HWND(overlay as _), HWND(hwnd as _)) {
+        Ok(t) => {
+            hide_thumb(&t);
+            tracing::debug!("minanim: pre-registered 0x{hwnd:X}");
+            Some(t)
+        }
+        Err(e) => {
+            tracing::debug!("minanim: pre-registering 0x{hwnd:X}: {e}");
+            None
+        }
+    };
+    let env = WorkerEnv { cache: &CACHE, enabled: &enabled, tracked: &tracked, alive: &alive, register: &register, hide: &hide_thumb };
+    let mut rechecks = Rechecks::default();
+    loop {
+        let job = match rechecks.next_due() {
+            Some(due) => match jobs.recv_timeout(due.saturating_duration_since(Instant::now())) {
+                Ok(job) => Some(job),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            },
+            None => match jobs.recv() {
+                Ok(job) => Some(job),
+                Err(_) => break,
+            },
         };
+        let now = Instant::now();
+        let mut dropped = match job {
+            Some(ThumbJob::Activated(hwnd)) => worker_activated(&env, &mut rechecks, hwnd, now),
+            Some(ThumbJob::AppsReady) => worker_activated(&env, &mut rechecks, unsafe { GetForegroundWindow() }.0 as isize, now),
+            Some(ThumbJob::Destroyed(hwnd)) => {
+                rechecks.done(hwnd);
+                lock(&CACHE).take(hwnd).into_iter().collect()
+            }
+            Some(ThumbJob::Return(t)) => worker_returned(&env, t.source(), t),
+            None => Vec::new(),
+        };
+        // Due re-checks also run between jobs, so a busy channel can't starve them.
+        if rechecks.next_due().is_some_and(|due| due <= Instant::now()) {
+            dropped.extend(worker_rechecks_due(&env, &mut rechecks, Instant::now()));
+        }
         // Unregistered here, outside the lock.
         drop(dropped);
     }
-    let all = cache().clear();
+    let all = lock(&CACHE).clear();
     drop(all);
 }
 
@@ -1076,6 +1222,85 @@ mod tests {
         assert_eq!(cache.clear(), vec![Entry(1), Entry(2), Entry(3)], "every thumbnail handed back to be unregistered");
         assert_eq!(cache.len(), 0);
         assert!(!cache.contains(1));
+    }
+
+    use std::cell::RefCell;
+
+    /// A worker environment over fakes: `tracked` and the registrations are inspectable.
+    struct Fakes {
+        cache: Mutex<ThumbCache<Entry>>,
+        tracked: RefCell<Vec<isize>>,
+        registered: RefCell<Vec<isize>>,
+    }
+
+    impl Fakes {
+        fn new() -> Self {
+            Fakes { cache: Mutex::new(ThumbCache::new(THUMB_CACHE)), tracked: RefCell::default(), registered: RefCell::default() }
+        }
+        fn with_env<R>(&self, f: impl FnOnce(&WorkerEnv<'_, Entry>) -> R) -> R {
+            let tracked = |h: isize| self.tracked.borrow().contains(&h);
+            let register = |h: isize| {
+                self.registered.borrow_mut().push(h);
+                Some(Entry(h))
+            };
+            let env = WorkerEnv { cache: &self.cache, enabled: &|| true, tracked: &tracked, alive: &|_| true, register: &register, hide: &|_| {} };
+            f(&env)
+        }
+    }
+
+    #[test]
+    fn untracked_activation_is_rechecked_and_cached() {
+        let ms = Duration::from_millis;
+        let fakes = Fakes::new();
+        let mut rechecks = Rechecks::default();
+        let t0 = Instant::now();
+        // A new app's window activates before the apps service tracks it: nothing to register yet.
+        fakes.with_env(|env| worker_activated(env, &mut rechecks, 7, t0));
+        assert!(fakes.registered.borrow().is_empty());
+        assert_eq!(rechecks.next_due(), Some(t0 + RECHECK_AFTER));
+        // Not due yet.
+        fakes.with_env(|env| worker_rechecks_due(env, &mut rechecks, t0 + ms(50)));
+        assert!(fakes.registered.borrow().is_empty());
+        // The apps service tracks it meanwhile; the re-check registers and caches it.
+        fakes.tracked.borrow_mut().push(7);
+        fakes.with_env(|env| worker_rechecks_due(env, &mut rechecks, t0 + RECHECK_AFTER));
+        assert_eq!(*fakes.registered.borrow(), vec![7]);
+        assert!(lock(&fakes.cache).contains(7));
+        assert_eq!(rechecks.next_due(), None, "done: no more re-checks");
+        // A window that never becomes tracked (a tool window) is re-checked RECHECKS times, then forgotten.
+        fakes.with_env(|env| worker_activated(env, &mut rechecks, 9, t0));
+        for i in 1..=u32::from(RECHECKS) {
+            assert!(rechecks.next_due().is_some(), "try {i}");
+            fakes.with_env(|env| worker_rechecks_due(env, &mut rechecks, t0 + RECHECK_AFTER * i));
+        }
+        assert_eq!(rechecks.next_due(), None);
+        assert!(!lock(&fakes.cache).contains(9));
+        assert_eq!(*fakes.registered.borrow(), vec![7]);
+    }
+
+    #[test]
+    fn startup_foreground_is_cached_after_first_enumeration() {
+        let fakes = Fakes::new();
+        let mut rechecks = Rechecks::default();
+        let t0 = Instant::now();
+        // At start the apps service hasn't enumerated yet: the window in front isn't tracked.
+        fakes.with_env(|env| worker_activated(env, &mut rechecks, 42, t0));
+        assert!(fakes.registered.borrow().is_empty());
+        // Its first window list arrives (AppsReady → the window in front again): cached, and its
+        // pending re-checks are dropped.
+        fakes.tracked.borrow_mut().push(42);
+        fakes.with_env(|env| worker_activated(env, &mut rechecks, 42, t0 + Duration::from_millis(600)));
+        assert_eq!(*fakes.registered.borrow(), vec![42]);
+        assert!(lock(&fakes.cache).contains(42));
+        assert_eq!(rechecks.next_due(), None);
+        // The apps service's signal reaches the worker as AppsReady.
+        let (tx, rx) = mpsc::channel();
+        *WORKER.lock().unwrap() = Some(tx);
+        apps_ready();
+        *WORKER.lock().unwrap() = None;
+        assert!(matches!(rx.try_recv(), Ok(ThumbJob::AppsReady)));
+        // Without a worker (gate pending) it does nothing.
+        apps_ready();
     }
 
     #[test]

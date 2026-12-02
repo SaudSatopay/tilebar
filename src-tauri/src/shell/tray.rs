@@ -139,6 +139,14 @@ fn really_missing(last: Option<Pick>, populated: bool) -> bool {
     last == Some(Pick::NoButtons) && populated
 }
 
+/// The plan for a click at `now`, or `None` when it is dropped ([`debounced`]). The panel's
+/// recorded hide (`hidden_at`) is consumed either way, so a dropped click can't leave it behind to
+/// turn the next real click into a [`ClickPlan::Leave`].
+fn click_after(last_press: Option<Instant>, hidden_at: &mut Option<Instant>, panel_visible: bool, now: Instant) -> Option<ClickPlan> {
+    let hidden_ago = hidden_at.take().map(|at| now.saturating_duration_since(at));
+    (!debounced(last_press, now)).then(|| click_plan(panel_visible, hidden_ago))
+}
+
 /// Whether a click at `now` is dropped because the last press ended less than
 /// [`CLICK_DEBOUNCE`] ago.
 fn debounced(last_press: Option<Instant>, now: Instant) -> bool {
@@ -489,15 +497,19 @@ pub fn tray_click(app: AppHandle, anchor: AnchorRect) {
 
 /// One click, on the shell message thread.
 fn on_click(app: &AppHandle, tile: Rect, edge: Edge, gap: i32) {
-    if WATCH.with(|w| debounced(w.borrow().last_press, Instant::now())) {
-        tracing::debug!("tray: click right after a press; dropped");
-        return;
-    }
     let steps = Win32Steps;
     let pid = steps.tray().map(window_pid).unwrap_or(0);
     let visible = pid != 0 && find_panel(pid).is_some_and(|p| unsafe { IsWindowVisible(HWND(p as _)) }.as_bool());
-    let hidden_ago = WATCH.with(|w| w.borrow_mut().hidden_at.take()).map(|at| at.elapsed());
-    match click_plan(visible, hidden_ago) {
+    let plan = WATCH.with(|w| {
+        let mut w = w.borrow_mut();
+        let last_press = w.last_press;
+        click_after(last_press, &mut w.hidden_at, visible, Instant::now())
+    });
+    let Some(plan) = plan else {
+        tracing::debug!("tray: click right after a press; dropped");
+        return;
+    };
+    match plan {
         ClickPlan::Leave => tracing::info!("tray: the press closed the panel; leaving it closed"),
         ClickPlan::Close => {
             WATCH.with(|w| w.borrow_mut().closing = true);
@@ -933,6 +945,23 @@ mod tests {
         assert!(!really_missing(Some(Pick::NoButtons), false), "a cold tree, not populated yet");
         assert!(!really_missing(None, true), "the last search timed out or failed");
         assert!(!really_missing(Some(Pick::Unsure), true), "a name timed out");
+    }
+
+    #[test]
+    fn a_dropped_click_does_not_swallow_the_next_one() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // A press opened the panel (ended at t0). A second click's press closes it at t0 + 140
+        // (Windows' outside-press dismissal), and the click itself is dropped by the debounce.
+        let mut hidden_at = Some(t0 + ms(140));
+        assert_eq!(click_after(Some(t0), &mut hidden_at, false, t0 + ms(150)), None);
+        assert_eq!(hidden_at, None, "the hide is consumed by the dropped click");
+        // The next real click (past the debounce, within 400 ms of that hide) opens the panel.
+        assert_eq!(click_after(Some(t0), &mut hidden_at, false, t0 + ms(420)), Some(ClickPlan::Open));
+        // Undebounced, the hide still means "this click's press closed it".
+        let mut hidden_at = Some(t0 + ms(1000));
+        assert_eq!(click_after(Some(t0), &mut hidden_at, false, t0 + ms(1100)), Some(ClickPlan::Leave));
+        assert_eq!(click_after(Some(t0), &mut None, true, t0 + ms(1100)), Some(ClickPlan::Close));
     }
 
     #[test]
