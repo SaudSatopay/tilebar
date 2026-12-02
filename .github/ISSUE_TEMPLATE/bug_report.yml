@@ -1,0 +1,29 @@
+name: Bug report
+description: Something in Tilebar doesn't work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tilebar version
+      placeholder: "0.2.1"
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version and display scaling
+      placeholder: "Windows 11 24H2, 150%"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log lines
+      description: From `%APPDATA%\Tilebar\logs`. They contain no tokens, but please check before pasting.
+      render: text
