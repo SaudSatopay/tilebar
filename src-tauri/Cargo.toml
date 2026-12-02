@@ -1,8 +1,10 @@
 [package]
 name = "tilebar"
-version = "0.2.0"
+version = "0.2.1"
 description = "Tilebar: a widget dock that replaces the Windows taskbar"
-authors = ["Tilebar"]
+authors = ["Saud Satopay"]
+license = "MIT"
+repository = "https://github.com/SaudSatopay/tilebar"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html

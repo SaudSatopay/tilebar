@@ -1,7 +1,11 @@
 {
   "name": "tilebar",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
+  "description": "A glassy, widget-packed dock that replaces the Windows 11 taskbar",
+  "author": "Saud Satopay",
+  "license": "MIT",
+  "repository": "github:SaudSatopay/tilebar",
   "type": "module",
   "scripts": {
     "dev": "vite",
