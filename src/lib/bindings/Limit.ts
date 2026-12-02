@@ -6,6 +6,6 @@ export type Limit = {
  */
 percent: number, 
 /**
- * unix ms
+ * unix ms; null when there is no active window
  */
-resets_at: number, };
+resets_at: number | null, };

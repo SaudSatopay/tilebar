@@ -526,7 +526,7 @@ fn poll_cycle(
 
 /// Start of the weekly window, from the weekly limit's reset time.
 fn window_start(weekly: &Limit) -> i64 {
-    weekly.resets_at - WEEK_MS
+    weekly.resets_at.unwrap_or_else(|| chrono::Utc::now().timestamp_millis()) - WEEK_MS
 }
 
 /// Why a poll is asked for outside the 5-minute schedule.
@@ -774,8 +774,8 @@ mod tests {
     fn good() -> ClaudeUsage {
         ClaudeUsage {
             status: ClaudeStatus::Ok,
-            session: Some(Limit { percent: 10.0, resets_at: 1 }),
-            weekly: Some(Limit { percent: 20.0, resets_at: 2 }),
+            session: Some(Limit { percent: 10.0, resets_at: Some(1) }),
+            weekly: Some(Limit { percent: 20.0, resets_at: Some(2) }),
             top_model: Some(ModelTokens { model: "Opus 5.5".into(), tokens: 99 }),
             updated_at: Some(5),
         }
@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn window_starts_a_week_before_the_weekly_reset() {
-        assert_eq!(window_start(&Limit { percent: 0.0, resets_at: 10 * WEEK_MS }), 9 * WEEK_MS);
+        assert_eq!(window_start(&Limit { percent: 0.0, resets_at: Some(10 * WEEK_MS) }), 9 * WEEK_MS);
     }
 
     #[test]

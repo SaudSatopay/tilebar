@@ -63,3 +63,12 @@ test('ok shows no warning dot', () => {
   render(<Tile data={claudeUsage} />);
   expect(screen.queryByRole('img')).toBeNull();
 });
+
+test('a session with no active window shows 0% and no countdown', () => {
+  const data: ClaudeUsage = { ...claudeUsage, session: { percent: 0, resets_at: null } };
+  render(<Tile data={data} />);
+  expect(screen.getByText('0%')).toBeInTheDocument();
+  expect(screen.getByRole('progressbar', { name: 'Session' })).toHaveAttribute('aria-valuenow', '0');
+  expect(screen.queryByText('2h 59m')).toBeNull();
+  expect(screen.getByText('28%')).toBeInTheDocument();
+});
