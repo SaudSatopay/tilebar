@@ -9,9 +9,9 @@
 .filled {
   background: linear-gradient(180deg, var(--battery-a), var(--battery-b));
   box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 0.18),
-    0 0 0 1px rgb(0 40 80 / 0.18);
-  color: #fff;
+    inset 0 1px 0 var(--battery-sheen),
+    0 0 0 1px var(--battery-edge);
+  color: var(--battery-text);
 }
 
 /* Charging: a few still "bubbles" in the gradient, as in the reference. */
@@ -20,10 +20,10 @@
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(circle at 14px 4px, rgb(255 255 255 / 0.5) 0 0.9px, transparent 1.5px),
-    radial-gradient(circle at 41px 5px, rgb(255 255 255 / 0.45) 0 0.9px, transparent 1.5px),
-    radial-gradient(circle at 47px 11px, rgb(255 255 255 / 0.4) 0 0.9px, transparent 1.5px),
-    radial-gradient(circle at 26px 47px, rgb(255 255 255 / 0.5) 0 0.9px, transparent 1.5px);
+    radial-gradient(circle at 14px 4px, var(--battery-bubble) 0 0.9px, transparent 1.5px),
+    radial-gradient(circle at 41px 5px, color-mix(in srgb, var(--battery-bubble) 90%, transparent) 0 0.9px, transparent 1.5px),
+    radial-gradient(circle at 47px 11px, color-mix(in srgb, var(--battery-bubble) 80%, transparent) 0 0.9px, transparent 1.5px),
+    radial-gradient(circle at 26px 47px, var(--battery-bubble) 0 0.9px, transparent 1.5px);
 }
 
 .value {

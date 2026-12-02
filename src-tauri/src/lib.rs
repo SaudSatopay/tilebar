@@ -1,8 +1,10 @@
+mod appearance;
 mod apps;
 mod config;
 mod dockimg;
 mod emit;
 mod popover;
+mod previews;
 mod services;
 mod settings;
 mod shell;
@@ -119,9 +121,16 @@ pub fn run() {
             services::weather::search_city,
             settings::get_settings,
             settings::get_layout,
+            settings::set_layout,
             settings::update_settings,
             settings::open_settings_window,
+            settings::open_widget_picker,
             settings::show_dock_menu,
+            shell::set_edge,
+            shell::set_dock_drag_offset,
+            shell::dock_window::set_drag_escape,
+            shell::glass::set_glass_tiles,
+            shell::glass::glass_freeze,
             shell::ms_settings::open_settings,
             services::audio::set_volume,
             services::audio::toggle_mute,
@@ -131,11 +140,21 @@ pub fn run() {
             shell::start_menu,
             apps::actions::app_click,
             apps::actions::app_action,
-            apps::actions::app_menu_closed
+            apps::actions::app_menu_closed,
+            shell::tray::tray_click,
+            previews::show_previews,
+            previews::hide_previews,
+            previews::set_preview_slots,
+            previews::preview_activate,
+            previews::preview_close,
+            apps::set_app_icon_rects
         ])
         .setup(move |app| {
+            // First, so every window finds the snapshot when it loads.
+            appearance::publish(app.handle());
             shell::setup(app)?;
             popover::setup(app);
+            previews::setup(app);
             // Release builds only: a dev build must not register its debug exe to start at login.
             #[cfg(not(debug_assertions))]
             settings::init_launch_at_login(app.handle());
@@ -147,7 +166,9 @@ pub fn run() {
             let apps = Arc::new(apps::AppsService::new());
             // Managed so the apps commands can reach its windows and last foreground window.
             app.manage(apps.clone());
-            let all: Vec<Arc<dyn services::Service>> = vec![
+            // After the apps service is managed: it maps a minimizing window to its dock icon.
+            shell::minanim::start(app.handle().clone());
+            let registry = services::ServiceRegistry(vec![
                 apps,
                 claude.clone(),
                 weather.clone(),
@@ -156,9 +177,15 @@ pub fn run() {
                 Arc::new(services::audio::AudioService),
                 Arc::new(services::radios::RadiosService),
                 Arc::new(services::screentime::ScreenTimeService),
-            ];
-            // The same layout `get_layout` gives the dock, fallback included.
-            services::start_for_layout(&cfg.effective_layout(), &all, &ctx);
+            ]);
+            // The same layout `get_layout` gives the dock, fallback included. Nothing runs yet.
+            let layout = cfg.effective_layout();
+            services::apply_layout(&[], &layout, &registry, &ctx);
+            settings::publish_layout(app.handle(), layout);
+            settings::publish_edit_mode_off(app.handle());
+            // `set_layout` starts and stops services from here on.
+            app.manage(registry);
+            app.manage(ctx);
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -181,6 +208,7 @@ pub fn run() {
             }
             RunEvent::ExitRequested { .. } => shell::taskbar::quit_and_restore(app),
             RunEvent::Exit => {
+                previews::stop();
                 services::screentime::flush_and_stop();
                 shell::appbar::APPBAR.unregister();
                 drop(LOG_GUARD.lock().unwrap_or_else(PoisonError::into_inner).take());

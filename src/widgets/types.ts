@@ -7,6 +7,8 @@ import type { FC } from 'react';
 export interface WidgetDef<T = unknown> {
   id: string;
   name: string;
+  /** One short, plain sentence for the widget picker's card, e.g. "Battery level and charging state". */
+  description: string;
   group: string;
   /**
    * The Rust event carrying this widget's payload (`widget:<id>`); its snapshot is fetched on
@@ -14,6 +16,11 @@ export interface WidgetDef<T = unknown> {
    */
   event: string;
   Tile: FC<{ data: T | undefined }>;
+  /**
+   * The payload the widget picker's static preview renders the tile with. Defaults to the widget's
+   * entry in `src/test/fixtures.ts` (the mock-mode data); set it for a widget with no fixture.
+   */
+  previewData?: T;
   /**
    * Optional popover. Clicking the tile opens it above the tile in the shared popover window
    * (`src/popover/PopoverRoot.tsx`), with the same `data` as the tile; the window is sized to it.

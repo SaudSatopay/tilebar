@@ -37,15 +37,15 @@
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  border-bottom: 1px solid rgb(255 255 255 / 0.22);
+  border-bottom: 1px solid var(--bars-baseline);
 }
 
 .bar {
   width: 1.5px;
   border-radius: 0.75px 0.75px 0 0;
-  background: #2e8ae8;
+  background: var(--bar);
 }
 
 .bar[data-current] {
-  background: #6cb2ff;
+  background: var(--bar-current);
 }

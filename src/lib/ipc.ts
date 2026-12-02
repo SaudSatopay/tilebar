@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { AnchorRect } from './bindings/AnchorRect';
 import type { City } from './bindings/City';
+import type { DockEdge } from './bindings/DockEdge';
 import type { MediaCmd } from './bindings/MediaCmd';
 import type { RadioKind } from './bindings/RadioKind';
 import type { SettingsPatch } from './bindings/SettingsPatch';
@@ -15,6 +16,14 @@ export function snapshot<T>(event: string): Promise<T | null> {
 /** Reports the dock content's width in CSS px; Rust re-centers the dock window to it. */
 export function setDockContentWidth(width: number): Promise<void> {
   return invoke<void>('set_dock_content_width', { width });
+}
+
+/**
+ * The dock's tile rects in dock-window CSS px; the glass blurs softer under them. Rust keeps the
+ * last ones and converts them for the dock's DPI.
+ */
+export function setGlassTiles(rects: AnchorRect[]): Promise<void> {
+  return invoke<void>('set_glass_tiles', { rects });
 }
 
 /** Restores the Windows taskbar exactly as it was, then quits the app. */
@@ -61,6 +70,39 @@ export function searchCity(q: string): Promise<City[]> {
 /** `config.layout`: the ordered widget ids the dock renders (Rust starts services from it too). */
 export function getLayout(): Promise<string[]> {
   return invoke<string[]>('get_layout');
+}
+
+/**
+ * Sets the dock's widgets: Rust keeps the known ids in order, each once, saves them, starts and
+ * stops their services, emits `dock:layout`, and returns the saved layout. Rejects a layout
+ * without `apps` or with no known widget.
+ */
+export function setLayout(ids: readonly string[]): Promise<string[]> {
+  return invoke<string[]>('set_layout', { ids });
+}
+
+/** Opens the widget picker window; the dock is in edit mode (`dock:edit`) until it closes. */
+export function openWidgetPicker(): Promise<void> {
+  return invoke<void>('open_widget_picker');
+}
+
+/** Docks the dock on `edge` (saved; the new `dock:appearance` re-places it). */
+export function setEdge(edge: DockEdge): Promise<void> {
+  return invoke<void>('set_edge', { edge });
+}
+
+/** While dragging the dock: moves its window `dy` CSS px (down when positive) from its place; 0 puts it back. */
+export function setDockDragOffset(dy: number): Promise<void> {
+  return invoke<void>('set_dock_drag_offset', { dy });
+}
+
+/**
+ * While an edge drag is past its threshold: registers plain Esc as a hotkey on the dock (it never
+ * has keyboard focus, so key events don't reach the page); Rust then emits `dock:drag-cancel`
+ * once. `false` releases it. Call `false` on every way out of a drag.
+ */
+export function setDragEscape(active: boolean): Promise<void> {
+  return invoke<void>('set_drag_escape', { active });
 }
 
 /** Current settings, for the Settings window. */
@@ -128,6 +170,53 @@ export function appMenuClosed(): Promise<void> {
   return invoke<void>('app_menu_closed');
 }
 
+/**
+ * The tray button: opens Windows' own hidden-icons panel next to `anchor` (the tile's rect in
+ * dock-window CSS px), or closes it when it is open.
+ */
+export function trayClick(anchor: AnchorRect): Promise<void> {
+  return invoke<void>('tray_click', { anchor });
+}
+
+/**
+ * Opens the hover previews of app `key` above `anchor` (its icon's rect in dock-window CSS px), or
+ * switches them to it. Rust does nothing for an app without windows, or with previews turned off.
+ */
+export function showPreviews(key: string, anchor: AnchorRect): Promise<void> {
+  return invoke<void>('show_previews', { key, anchor });
+}
+
+/** Closes the hover previews (a no-op when closed). */
+export function hidePreviews(): Promise<void> {
+  return invoke<void>('hide_previews');
+}
+
+/**
+ * The preview window's thumbnail boxes: `[hwnd, rect]` pairs, rects in preview-window CSS px.
+ * Rust draws each window's live thumbnail there, and shows the window on the first report.
+ */
+export function setPreviewSlots(slots: Array<[number, AnchorRect]>): Promise<void> {
+  return invoke<void>('set_preview_slots', { slots });
+}
+
+/** A preview card was clicked: bring that window to the front and close the previews. */
+export function previewActivate(hwnd: number): Promise<void> {
+  return invoke<void>('preview_activate', { hwnd });
+}
+
+/** A preview card's × was clicked: ask that window to close, as its own close button would. */
+export function previewClose(hwnd: number): Promise<void> {
+  return invoke<void>('preview_close', { hwnd });
+}
+
+/**
+ * Where the app icons are, for the minimize animation: `['', visible apps area]` then
+ * `[app key, icon rect]` pairs, in dock-window CSS px. Sent at most once per animation frame.
+ */
+export function setAppIconRects(rects: Array<[string, AnchorRect]>): Promise<void> {
+  return invoke<void>('set_app_icon_rects', { rects });
+}
+
 /** Toggles the Windows Start menu. */
 export function startMenu(): Promise<void> {
   return invoke<void>('start_menu');
@@ -145,9 +234,15 @@ export const cmd = {
   refreshClaude,
   searchCity,
   getLayout,
+  setLayout,
   getSettings,
   updateSettings,
   openSettingsWindow,
+  openWidgetPicker,
+  setEdge,
+  setDockDragOffset,
+  setDragEscape,
+  setGlassTiles,
   showDockMenu,
   openSettings,
   setVolume,
@@ -159,4 +254,11 @@ export const cmd = {
   appAction,
   appMenuClosed,
   startMenu,
+  trayClick,
+  showPreviews,
+  hidePreviews,
+  setPreviewSlots,
+  previewActivate,
+  previewClose,
+  setAppIconRects,
 };

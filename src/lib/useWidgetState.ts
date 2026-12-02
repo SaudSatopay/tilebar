@@ -2,11 +2,15 @@ import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { snapshot } from './ipc';
 
-/** Current state for a widget event: initial snapshot, then live updates. */
+/**
+ * Current state for a widget event: initial snapshot, then live updates. An empty `event`
+ * subscribes to nothing and stays undefined.
+ */
 export function useWidgetState<T>(event: string): T | undefined {
   const [value, setValue] = useState<T | undefined>(undefined);
 
   useEffect(() => {
+    if (!event) return;
     let active = true;
     let gotEvent = false;
     let unlisten: (() => void) | undefined;

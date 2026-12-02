@@ -4,7 +4,10 @@ import type { ClaudeStatus, Limit } from './types';
 /** What replaces the numbers when there are none to show; null when the numbers are shown. */
 export function statusMessage(status: ClaudeStatus): string | null {
   if (status === 'signed_out') return 'Sign in to Claude Code';
-  if (status === 'expired') return 'Open Claude Code to refresh';
+  // expired: nothing the dock can renew with. renew_failed: it tried and is backing off.
+  if (status === 'expired' || status === 'renew_failed') return 'Open Claude Code to refresh';
+  // The refresh token was rejected: only a new sign-in helps.
+  if (status === 'sign_in_again') return 'Open Claude Code to sign in again';
   return null;
 }
 

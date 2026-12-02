@@ -2,10 +2,15 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Dock } from "./dock/Dock";
+import { AppearanceRoot } from "./lib/appearance";
+import { PickerRoot } from "./picker/PickerRoot";
 import { PopoverRoot } from "./popover/PopoverRoot";
+import { PreviewRoot } from "./previews/PreviewRoot";
 import { SettingsRoot } from "./settings/SettingsRoot";
 import "./styles/tokens.css";
+import "./styles/themes.css";
 import "./styles/global.css";
+import "./styles/appearance.css";
 
 function windowLabel(): string {
   try {
@@ -27,9 +32,15 @@ async function main() {
     root = <PopoverRoot />;
   } else if (label === "settings") {
     root = <SettingsRoot />;
+  } else if (label === "picker") {
+    root = <PickerRoot />;
+  } else if (label === "preview") {
+    root = <PreviewRoot />;
   } else {
     let mockData: Record<string, unknown> | undefined;
-    // `import.meta.env.DEV` is false in builds, so the fixtures never reach the bundle.
+    // Mock mode is dev-only: `import.meta.env.DEV` is false in builds, so this dynamic import (and
+    // the mock clock below) never runs there. The picker window imports the fixtures statically
+    // for its tile previews, so they are in the bundle anyway.
     if (import.meta.env.DEV && mockRequested()) {
       const [fixtures, ticker, format] = await Promise.all([
         import("./test/fixtures"),
@@ -43,8 +54,12 @@ async function main() {
     }
     root = <Dock mockData={mockData} />;
   }
+  // Every window follows the dock's appearance (data-edge, data-size, data-shape, data-style and
+  // --size-factor on <html>, and useAppearance).
   ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
-    <React.StrictMode>{root}</React.StrictMode>,
+    <React.StrictMode>
+      <AppearanceRoot>{root}</AppearanceRoot>
+    </React.StrictMode>,
   );
 }
 

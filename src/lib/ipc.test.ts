@@ -119,3 +119,15 @@ test('the apps commands send their arguments as named', async () => {
     ['app_menu_closed', {}],
   ]);
 });
+
+test('the v2 layout, picker and placement commands pass their arguments through', async () => {
+  expect(await recorded(() => cmd.setLayout(['apps', 'battery']))).toEqual([['set_layout', { ids: ['apps', 'battery'] }]]);
+  expect(await recorded(() => cmd.openWidgetPicker())).toEqual([['open_widget_picker', {}]]);
+  expect(await recorded(() => cmd.setEdge('top'))).toEqual([['set_edge', { edge: 'top' }]]);
+  expect(await recorded(() => cmd.setDockDragOffset(-120.5))).toEqual([['set_dock_drag_offset', { dy: -120.5 }]]);
+});
+
+test('setGlassTiles invokes set_glass_tiles with the rects', async () => {
+  const rects = [{ x: 5, y: 3, width: 90, height: 54 }];
+  expect(await recorded(() => cmd.setGlassTiles(rects))).toEqual([['set_glass_tiles', { rects }]]);
+});

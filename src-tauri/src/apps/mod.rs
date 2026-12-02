@@ -33,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{self, Config, LaunchTarget, PinnedApp};
 use crate::emit::ChangeEmitter;
+use crate::popover::AnchorRect;
 use crate::services::{Service, ServiceCtx};
 use crate::shell::msgwindow::{self, ShellMsg};
 
@@ -99,6 +100,9 @@ pub struct AppsService {
     items: Arc<Mutex<Vec<AppItem>>>,
     worker: Mutex<Option<Sender<Event>>>,
     app: Mutex<Option<AppHandle>>,
+    /// Where the dock's app icons are, by item key, in dock-window CSS px (`set_app_icon_rects`);
+    /// the key `""` is the visible apps area. For the minimize animation (v2 spec §5.7).
+    icon_rects: Mutex<HashMap<String, AnchorRect>>,
 }
 
 impl AppsService {
@@ -129,6 +133,26 @@ impl AppsService {
         let pins = self.app.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(current_pins).unwrap_or_default();
         let windows = self.windows.lock().unwrap_or_else(PoisonError::into_inner);
         group_windows(&pins, &windows, key).iter().map(|w| (w.hwnd, enumerate::is_minimized(w.hwnd))).collect()
+    }
+
+    /// Replaces the icon rects with the apps tile's latest report.
+    pub fn set_icon_rects(&self, rects: Vec<(String, AnchorRect)>) {
+        *self.icon_rects.lock().unwrap_or_else(PoisonError::into_inner) = rects.into_iter().collect();
+    }
+
+    /// A copy of the icon rects, or `None` while another thread holds them: the minimize
+    /// animation decides inside another app's blocking call and never waits.
+    pub fn try_icon_rects(&self) -> Option<HashMap<String, AnchorRect>> {
+        self.icon_rects.try_lock().ok().map(|r| r.clone())
+    }
+
+    /// The key of the item (dock icon) holding window `hwnd`, or `None` if it isn't tracked or a
+    /// lock it needs is busy: like [`Self::try_icon_rects`], it never waits.
+    pub fn try_item_key_of(&self, hwnd: isize) -> Option<String> {
+        let app = self.app.try_lock().ok()?.clone()?;
+        let pins = app.state::<Mutex<Config>>().try_lock().ok()?.pinned.clone();
+        let windows = self.windows.try_lock().ok()?;
+        grouping::item_key_of(&pins, &windows, hwnd)
     }
 
     /// Rebuilds and emits the items, e.g. after `config.pinned` changed. Returns at once.
@@ -189,6 +213,15 @@ impl Service for AppsService {
     }
 }
 
+/// The apps tile's icon rects (see [`AppsService::set_icon_rects`]): `["", apps area]` then
+/// `[item key, icon rect]`, in dock-window CSS px. Sent at most once per animation frame.
+#[tauri::command]
+pub fn set_app_icon_rects(app: AppHandle, rects: Vec<(String, AnchorRect)>) {
+    if let Some(apps) = app.try_state::<Arc<AppsService>>() {
+        apps.set_icon_rects(rects);
+    }
+}
+
 enum Event {
     Shell(ShellMsg),
     Refresh,
@@ -207,7 +240,7 @@ fn wakes_worker(msg: &ShellMsg, tracked: impl Fn(isize) -> bool) -> bool {
             HSHELL_REDRAW | HSHELL_FLASH => !tracked(hwnd),
             _ => false,
         },
-        ShellMsg::Foreground(_) | ShellMsg::DisplayChanged | ShellMsg::TaskbarCreated => true,
+        ShellMsg::Foreground(_) | ShellMsg::DisplayChanged | ShellMsg::IconSizeChanged | ShellMsg::TaskbarCreated => true,
         _ => false,
     }
 }
@@ -221,7 +254,7 @@ struct Batch {
     redraw: Vec<isize>,
     /// Foreground changes, in order.
     foreground: Vec<isize>,
-    /// Icon size may have changed.
+    /// Icon size may have changed (a display change, or the dock's S / M / L size).
     display: bool,
     /// Rebuild and emit (pins changed).
     publish: bool,
@@ -250,6 +283,8 @@ impl Batch {
                 self.display = true;
                 self.enumerate = true;
             }
+            // S / M / L: the same windows, icons at a new pixel size.
+            Event::Shell(ShellMsg::IconSizeChanged) => self.display = true,
             // A new Explorer means new shell windows.
             Event::Shell(ShellMsg::TaskbarCreated) => self.enumerate = true,
             Event::Shell(_) => {}
@@ -281,6 +316,8 @@ impl Worker {
         let fg = unsafe { GetForegroundWindow() }.0 as isize;
         self.note_foreground(&[fg]);
         self.enumerate();
+        // Windows count as tracked from now on: the minimize animation caches the one in front.
+        crate::shell::minanim::apps_ready();
         self.publish();
         while let Ok(first) = rx.recv() {
             let mut batch = Batch::default();
@@ -448,12 +485,19 @@ fn seed_pins_on_first_run(app: &AppHandle) {
     }
 }
 
-/// The icon size in physical pixels for the dock's current DPI.
+/// The icon size in physical pixels for the dock's current DPI and size (S / M / L).
 fn icon_px() -> u32 {
     let dock = crate::shell::dock_window::hwnd();
     let dpi = if dock.is_invalid() { 0 } else { unsafe { GetDpiForWindow(dock) } };
     let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
-    (ICON_DIP * scale).ceil() as u32
+    icon_px_for(scale, crate::shell::appbar::APPBAR.size_factor())
+}
+
+/// `ICON_DIP` at `scale` and the dock's zoom `factor`, rounded up. Rounded to 1/1000 px first so
+/// float noise (56.00000000000001) can't add a pixel.
+fn icon_px_for(scale: f64, factor: f64) -> u32 {
+    let px = ICON_DIP * scale * factor;
+    ((px * 1000.0).round() / 1000.0).ceil() as u32
 }
 
 /// Initializes COM (STA) for its lifetime if this thread hasn't already; harmless if it has.
@@ -492,6 +536,14 @@ pub(crate) fn prop_string(store: &IPropertyStore, key: &PROPERTYKEY) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_px_ignores_float_noise_and_rounds_up() {
+        assert_eq!(icon_px_for(1.5, 7.0 / 6.0), 56); // 32 * 1.5 * 7/6 = 56.00000000000001
+        assert_eq!(icon_px_for(1.0, 1.0), 32);
+        assert_eq!(icon_px_for(1.0, 1.167), 38); // 37.344
+        assert_eq!(icon_px_for(1.0, 0.867), 28); // 27.744
+    }
 
     fn batch(events: Vec<Event>) -> (Batch, bool) {
         let mut b = Batch::default();
@@ -557,6 +609,28 @@ mod tests {
         ] {
             assert!(!wakes_worker(&msg, tracked), "{msg:?}");
         }
+    }
+
+    // Final review m-2: S / M / L must not rebuild the glass (a ~0.5 s tint blink) or
+    // re-enumerate every window; only the icons are re-extracted at the new pixel size.
+    #[test]
+    fn size_change_does_not_rebuild_glass_or_reenumerate() {
+        let msg = crate::shell::after_size_factor_change(1.0, 1.167).expect("a size change broadcasts");
+        assert!(matches!(msg, ShellMsg::IconSizeChanged), "{msg:?}");
+        assert!(crate::shell::after_size_factor_change(1.0, 1.0).is_none(), "same size: nothing");
+        // The glass ignores it: it follows the resized window, no device rebuild.
+        assert_eq!(crate::shell::glass::shell_effect(&msg), None);
+        // The apps re-extract icons without re-enumerating.
+        assert!(wakes_worker(&msg, |_| false));
+        let (b, alive) = batch(vec![Event::Shell(msg)]);
+        assert!(alive);
+        assert!(b.display, "icons at the new pixel size");
+        assert!(!b.enumerate, "no window re-enumeration");
+        assert!(b.foreground.is_empty() && b.redraw.is_empty() && !b.publish);
+        assert!(!b.is_empty());
+        // A real display change still does both.
+        let (b, _) = batch(vec![Event::Shell(ShellMsg::DisplayChanged)]);
+        assert!(b.display && b.enumerate);
     }
 
     #[test]

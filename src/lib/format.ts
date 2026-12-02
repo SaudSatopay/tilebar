@@ -57,9 +57,13 @@ export function formatResetDay(resetsAt: number): string {
   return `${d.getDate()} ${dtf('wd-short', { weekday: 'short' }).format(d)}`;
 }
 
-/** `{ time: '11:21', meridiem: 'PM' }`; meridiem is empty in 24-hour locales. */
-export function formatTime(d: Date): { time: string; meridiem: string } {
-  const parts = dtf('time', { hour: 'numeric', minute: '2-digit' }).formatToParts(d);
+/** `{ time: '11:21', meridiem: 'PM' }`, or with `h24` `{ time: '23:21', meridiem: '' }`. */
+export function formatTime(d: Date, h24: boolean): { time: string; meridiem: string } {
+  const parts = dtf(h24 ? 'time-24' : 'time-12', {
+    hour: h24 ? '2-digit' : 'numeric',
+    minute: '2-digit',
+    hourCycle: h24 ? 'h23' : 'h12',
+  }).formatToParts(d);
   const meridiem = parts.find((p) => p.type === 'dayPeriod')?.value ?? '';
   const time = parts
     .filter((p) => p.type !== 'dayPeriod')

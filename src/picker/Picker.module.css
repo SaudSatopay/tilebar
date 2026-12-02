@@ -1,0 +1,74 @@
+/* The widget picker: a normal window. Colours come from the theme tokens so it follows the style. */
+.page {
+  box-sizing: border-box;
+  height: 100vh;
+  overflow-y: auto;
+  padding: 16px 20px 20px;
+  background: var(--start-fill);
+  color: var(--text-1);
+  font: 13px var(--font-text);
+  user-select: none;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.title { margin: 0; font: 600 16px var(--font-display); }
+.hint { margin: -8px 0 0; color: var(--text-2); }
+.search {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--tile-border);
+  border-radius: 6px;
+  background: var(--chip-fill);
+  color: var(--text-1);
+  font: inherit;
+}
+.search::placeholder { color: var(--text-3); }
+.search:focus-visible, .add:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.section { display: flex; flex-direction: column; gap: 8px; }
+.heading { margin: 0; font: 600 12px var(--font-text); color: var(--text-2); }
+.cards { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.card {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-template-areas: "preview preview" "text action";
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--tile-fill);
+  box-shadow: inset 0 0 0 1px var(--tile-border);
+}
+/* The tile as drawn in the dock, static: never clickable, never focusable, clipped to the card. */
+.preview {
+  grid-area: preview;
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  pointer-events: none;
+  background: var(--dock-bg);
+  border-radius: var(--tile-radius);
+  padding: 3px 5px;
+  box-sizing: border-box;
+  white-space: nowrap;
+  color: var(--text-1);
+}
+.text { grid-area: text; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.name { font-weight: 600; }
+.desc { color: var(--text-2); }
+.add {
+  grid-area: action;
+  padding: 5px 14px;
+  border: 1px solid var(--tile-border);
+  border-radius: 6px;
+  background: var(--chip-fill);
+  color: var(--text-1);
+  font: inherit;
+  cursor: pointer;
+}
+.add:hover:not(:disabled) { background: var(--app-active); }
+.add:disabled { color: var(--text-3); cursor: default; }
+.empty { margin: 0; color: var(--text-2); }
+.error { margin: 0; color: var(--weekday-red); }

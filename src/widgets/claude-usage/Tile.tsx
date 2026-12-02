@@ -31,12 +31,12 @@ export function Tile({ data }: { data: ClaudeUsage | undefined }) {
         <div className={`${s.grid} ${failed ? s.dimmed : ''}`}>
           <span className={s.label}>Session</span>
           <Bar label="Session" limit={session} />
-          <span className={s.meta}>{session ? formatCountdown(session.resets_at, now) : ''}</span>
+          <span className={s.meta}>{session?.resets_at != null ? formatCountdown(session.resets_at, now) : ''}</span>
           <span className={s.value}>{percent(session)}</span>
 
           <span className={s.label}>Weekly</span>
           <Bar label="Weekly" limit={weekly} />
-          <span className={s.meta}>{weekly ? formatResetDay(weekly.resets_at) : ''}</span>
+          <span className={s.meta}>{weekly?.resets_at != null ? formatResetDay(weekly.resets_at) : ''}</span>
           <span className={s.value}>{percent(weekly)}</span>
 
           <span className={s.label}>{top ? top.model : '–'}</span>

@@ -36,12 +36,12 @@ export function Popover({ data }: { data: ClaudeUsage | undefined }) {
           <LimitRow
             label="Session"
             limit={data?.session ?? null}
-            meta={(l) => `Resets in ${formatCountdown(l.resets_at, now)}`}
+            meta={(l) => (l.resets_at == null ? '' : `Resets in ${formatCountdown(l.resets_at, now)}`)}
           />
           <LimitRow
             label="Weekly"
             limit={data?.weekly ?? null}
-            meta={(l) => `Resets ${formatResetDay(l.resets_at)}`}
+            meta={(l) => (l.resets_at == null ? '' : `Resets ${formatResetDay(l.resets_at)}`)}
           />
           <div className={s.row}>
             <span className={s.label}>{top ? top.model : '–'}</span>

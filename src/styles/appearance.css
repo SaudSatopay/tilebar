@@ -1,0 +1,39 @@
+/* Dock size and shape (v2 spec §5.3, §5.5). The windows mirror the dock's appearance onto
+   <html> (data-size, data-shape, data-edge and --size-factor: src/lib/appearance.ts). */
+
+/* S / M / L scale the whole dock uniformly (tiles, type, radii and icons). Rust sizes the window
+   to the same factor. Only the dock root is zoomed; the other windows' roots are left alone. */
+[data-dock-root] {
+  zoom: var(--size-factor, 1);
+}
+
+/* A px max-width on a zoomed element is a layout length: it paints at cap * zoom (measured in
+   Edge 158). Dock.tsx sets --dock-max-width to the
+   visual cap (screen width minus the side margins), so divide the zoom out. The extra :root
+   outranks the module's .dock rule, and the full-width rule below ties it and comes later. Without the variable the declaration is invalid and the
+   cap is none. */
+:root [data-dock-root] {
+  max-width: calc(var(--dock-max-width) / var(--size-factor, 1));
+}
+
+/* Full width: the bar spans the window (Rust makes the window the monitor's width), its tiles
+   stay centered (a % width is not scaled by the zoom), and its corners are square on the screen-edge side. */
+[data-shape="full_width"] [data-dock-root] {
+  width: 100%;
+  max-width: none;
+  justify-content: center;
+}
+
+[data-shape="full_width"][data-edge="bottom"] [data-dock-root] {
+  border-top-left-radius: var(--dock-radius);
+  border-top-right-radius: var(--dock-radius);
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+[data-shape="full_width"][data-edge="top"] [data-dock-root] {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+  border-bottom-left-radius: var(--dock-radius);
+  border-bottom-right-radius: var(--dock-radius);
+}

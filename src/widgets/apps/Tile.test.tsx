@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { apps } from '../../test/fixtures';
+import { LiveTileScope } from '../live';
 import { menuEntries } from './menu';
 import { Tile } from './Tile';
 import type { AppItem } from './types';
@@ -157,4 +158,45 @@ test('right-click opens a native menu whose entries invoke app_action', async ()
       ['app_action', { key: 'terminal', action: 'close' }],
     ]),
   );
+});
+
+test('apps_tile_reports_icon_rects_on_layout_and_scroll', async () => {
+  // Lay the buttons out 46 px apart, shifted by the scroller's scroll position.
+  const restore = HTMLElement.prototype.getBoundingClientRect;
+  HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+    const scroller = this.closest<HTMLElement>('[data-apps-scroll]');
+    if (this.hasAttribute('data-apps-scroll')) return { left: 60, top: 3, width: 150, height: 54 } as DOMRect;
+    const key = this.dataset.appKey;
+    if (key === undefined || !scroller) return restore.call(this);
+    const i = [...scroller.querySelectorAll('[data-app-key]')].indexOf(this);
+    const left = 64 + i * 46 - scroller.scrollLeft;
+    return { left, top: 3, width: 33, height: 54 } as DOMRect;
+  };
+  try {
+    const { container } = render(
+      <LiveTileScope>
+        <Tile data={apps} />
+      </LiveTileScope>,
+    );
+    const reports = () => calls.filter(([c]) => c === 'set_app_icon_rects').map(([, a]) => a.rects as Array<[string, { x: number }]>);
+    await waitFor(() => expect(reports()).toHaveLength(1));
+    const first = reports()[0];
+    // The visible apps area under the reserved key '', then each app's icon.
+    expect(first.map(([k]) => k)).toEqual(['', 'browser', 'terminal', 'recorder', 'files']);
+    expect(first[0][1]).toEqual({ x: 60, y: 3, width: 150, height: 54 });
+    expect(first[2][1]).toEqual({ x: 110, y: 3, width: 33, height: 54 });
+
+    const scroller = container.querySelector<HTMLElement>('[data-apps-scroll]')!;
+    scroller.scrollLeft = 46;
+    fireEvent.scroll(scroller);
+    fireEvent.scroll(scroller); // a second event in the same frame adds no report
+    await waitFor(() => expect(reports()).toHaveLength(2));
+    expect(reports()[1][2][1]).toEqual({ x: 64, y: 3, width: 33, height: 54 });
+    // Nothing moved: no new report.
+    fireEvent.scroll(scroller);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(reports()).toHaveLength(2);
+  } finally {
+    HTMLElement.prototype.getBoundingClientRect = restore;
+  }
 });

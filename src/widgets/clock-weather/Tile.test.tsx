@@ -2,6 +2,8 @@ import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test } from 'vitest';
 import { freezeMinute } from '../../lib/ticker';
+import { AppearanceContext } from '../../lib/appearance';
+import type { Appearance } from '../../lib/bindings/Appearance';
 import { MOCK_NOW, weather } from '../../test/fixtures';
 import { Tile } from './Tile';
 
@@ -89,4 +91,39 @@ test('"Set city" opens Settings only, not the notification center behind it', ()
   fireEvent.keyDown(tile, { key: 'Enter' });
   expect(calls).toEqual(['open_settings_window', 'notification_center', 'notification_center']);
   clearMocks();
+});
+
+const appearance = (clock_24h: boolean): Appearance => ({
+  edge: 'bottom',
+  size: 'm',
+  shape: 'pill',
+  style: 'glass',
+  clock_24h,
+  size_factor: 1,
+});
+
+test('a 24-hour appearance shows 23:21 with no meridiem', () => {
+  render(
+    <AppearanceContext.Provider value={appearance(true)}>
+      <Tile data={weather} />
+    </AppearanceContext.Provider>,
+  );
+  expect(screen.getByText('23:21')).toBeInTheDocument();
+  expect(screen.queryByText('PM')).toBeNull();
+  expect(screen.getByRole('button', { name: /Notification center/ })).toHaveAccessibleName(
+    'Notification center, SUNDAY Oct 11 23:21',
+  );
+});
+
+test('a 12-hour appearance, or none yet, shows 11:21 PM', () => {
+  const { unmount } = render(
+    <AppearanceContext.Provider value={appearance(false)}>
+      <Tile data={weather} />
+    </AppearanceContext.Provider>,
+  );
+  expect(screen.getByText('11:21')).toBeInTheDocument();
+  expect(screen.getByText('PM')).toBeInTheDocument();
+  unmount();
+  render(<Tile data={weather} />);
+  expect(screen.getByText('PM')).toBeInTheDocument();
 });

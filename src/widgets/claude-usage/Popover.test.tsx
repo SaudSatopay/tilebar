@@ -63,6 +63,12 @@ test('expired shows the refresh hint instead of numbers', () => {
   expect(screen.queryByRole('progressbar')).toBeNull();
 });
 
+test('sign_in_again_copy', () => {
+  render(<Popover data={withStatus('sign_in_again')} />);
+  expect(screen.getByText('Open Claude Code to sign in again')).toBeInTheDocument();
+  expect(screen.queryByRole('progressbar')).toBeNull();
+});
+
 test('error keeps the last values and shows a warning dot', () => {
   const { container } = render(<Popover data={withStatus('error')} />);
   expect(screen.getByText('34%')).toBeInTheDocument();
